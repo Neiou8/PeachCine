@@ -3,9 +3,11 @@ package app.peachcine.android
 import android.app.PictureInPictureParams
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.media.AudioManager
+import android.media.MediaCodecInfo
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -21,6 +23,7 @@ import androidx.annotation.OptIn
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.Lifecycle
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
@@ -34,6 +37,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -59,10 +63,16 @@ class MainActivity : FlutterFragmentActivity() {
     private val handler = Handler(Looper.getMainLooper())
     private var background = false
     private var baseItem: MediaItem? = null
+    private var mediaGeneration = 0
     private val loadedSubtitles = LinkedHashMap<String, MediaItem.SubtitleConfiguration>()
     private var activeSubtitleId: String? = null
     private var subtitlesEnabled = true
     private var seekRequest = 0
+    private var seekToken = 0
+    private var seekInFlight = false
+    private var seekAcked = false
+    private var seekIndicatorShown = false
+    private var activityStopped = false
     private var decoderName = ""
     private var codec = ""
     private var lastError: Pair<String, Int>? = null
@@ -74,6 +84,21 @@ class MainActivity : FlutterFragmentActivity() {
     private var normalSpeed = 1.0f
     private var speedBoostActive = false
 
+    private val seekIndicatorRunnable = Runnable {
+        if (seekInFlight && !seekIndicatorShown) {
+            seekIndicatorShown = true
+            publish()
+        }
+    }
+
+    private val pendingPipExitPause = Runnable {
+        if (!isInPictureInPictureMode && !background &&
+            (activityStopped || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))) {
+            player?.pause()
+            publish()
+        }
+    }
+
     private val tick = object : Runnable {
         override fun run() {
             publish()
@@ -81,8 +106,31 @@ class MainActivity : FlutterFragmentActivity() {
         }
     }
 
+    private fun resetSeekingState() {
+        seekToken++
+        handler.removeCallbacks(seekIndicatorRunnable)
+        seekInFlight = false
+        seekAcked = false
+        seekIndicatorShown = false
+    }
+
+    private fun maybeClearSeeking(active: Player) {
+        if (!seekInFlight) return
+        val state = active.playbackState
+        if (state == Player.STATE_IDLE || state == Player.STATE_ENDED ||
+            (seekAcked && state != Player.STATE_BUFFERING)) {
+            handler.removeCallbacks(seekIndicatorRunnable)
+            seekInFlight = false
+            seekAcked = false
+            seekIndicatorShown = false
+        }
+    }
+
     private val listener = object : Player.Listener {
-        override fun onEvents(player: Player, events: Player.Events) = publish()
+        override fun onEvents(player: Player, events: Player.Events) {
+            maybeClearSeeking(player)
+            publish()
+        }
         override fun onTracksChanged(tracks: Tracks) {
             val active = player ?: return
             if (subtitlesEnabled && activeSubtitleId != null) {
@@ -95,6 +143,7 @@ class MainActivity : FlutterFragmentActivity() {
             publish()
         }
         override fun onPlayerError(error: PlaybackException) {
+            resetSeekingState()
             val response = generateSequence(error.cause) { it.cause }
                 .filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()?.responseCode ?: 0
             lastError = error.errorCodeName to response
@@ -118,6 +167,12 @@ class MainActivity : FlutterFragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableHighRefreshRate()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        activityStopped = false
+        handler.removeCallbacks(pendingPipExitPause)
     }
 
     override fun onResume() {
@@ -178,12 +233,33 @@ class MainActivity : FlutterFragmentActivity() {
             })
         MethodChannel(messenger, "app.peachcine.android/player").setMethodCallHandler(::command)
         MethodChannel(messenger, "app.peachcine.android/system").setMethodCallHandler { call, result ->
-            if (call.method != "secure") {
-                result.notImplemented()
-            } else {
-                if (call.arguments == true) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                result.success(null)
+            when (call.method) {
+                "secure" -> {
+                    if (call.arguments == true) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    result.success(null)
+                }
+                "openUrl" -> {
+                    val raw = (call.arguments as? String)?.trim().orEmpty()
+                    val allowedExternalUrls = setOf(
+                        "https://github.com/Neiou8/PeachCine",
+                        "https://github.com/Neiou8/PeachCine/issues",
+                    )
+                    if (raw !in allowedExternalUrls) {
+                        result.success(false)
+                    } else {
+                        val opened = runCatching {
+                            startActivity(
+                                Intent(Intent.ACTION_VIEW, Uri.parse(raw)).apply {
+                                    addCategory(Intent.CATEGORY_BROWSABLE)
+                                }
+                            )
+                            true
+                        }.getOrDefault(false)
+                        result.success(opened)
+                    }
+                }
+                else -> result.notImplemented()
             }
         }
         EventChannel(messenger, "app.peachcine.android/events").setStreamHandler(object : EventChannel.StreamHandler {
@@ -210,7 +286,10 @@ class MainActivity : FlutterFragmentActivity() {
             "seekRequest" to seekRequest,
             "duration" to active.duration.takeUnless { it == C.TIME_UNSET },
             "playing" to active.isPlaying,
+            "playWhenReady" to active.playWhenReady,
             "buffering" to (active.playbackState == Player.STATE_BUFFERING),
+            "seeking" to seekInFlight,
+            "seekLoading" to (seekInFlight && seekIndicatorShown),
             "ended" to (active.playbackState == Player.STATE_ENDED),
             "pip" to isInPictureInPictureMode,
             "decoder" to decoderName,
@@ -256,10 +335,16 @@ class MainActivity : FlutterFragmentActivity() {
                 initialize(call, result)
                 return
             }
+            if (call.method == "getDecodeCapabilities") {
+                result.success(detectDecodeCapabilities())
+                return
+            }
             val active = player
             when (call.method) {
                 "setMedia" -> {
                     requireNotNull(active)
+                    resetSeekingState()
+                    mediaGeneration++
                     loadedSubtitles.clear()
                     PlaybackService.current?.allowedSubtitleUris = emptySet()
                     val builder = MediaItem.Builder().setUri(requireNotNull(call.argument<String>("url")))
@@ -269,22 +354,68 @@ class MainActivity : FlutterFragmentActivity() {
                     val initialSubtitle = registerSubtitle(call.argument<Map<String, String>>("subtitle"))
                     subtitlesEnabled = call.argument<Boolean>("subtitlesOff") != true
                     activeSubtitleId = initialSubtitle?.id
+                    active.trackSelectionParameters = active.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                        .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                        .build()
                     selectTextTracks(active, subtitlesEnabled, activeSubtitleId)
                     lastError = null
                     val item = if (loadedSubtitles.isEmpty()) requireNotNull(baseItem)
                         else builder.setSubtitleConfigurations(loadedSubtitles.values.toList()).build()
                     PlaybackService.current?.startup?.started = android.os.SystemClock.elapsedRealtime()
+                    val autoPlay = call.argument<Boolean>("autoPlay") != false
                     active.setMediaItem(item, call.argument<Number>("startPositionMs")?.toLong() ?: 0L)
+                    active.playWhenReady = autoPlay
                     active.prepare()
-                    active.play()
                 }
                 "play" -> active?.play()
                 "pause" -> active?.pause()
                 "seekTo" -> {
                     val target = requireNotNull(call.argument<Number>("position")).toLong()
                     requireNotNull(active)
-                    active.seekTo(target)
+                    resetSeekingState()
                     seekRequest = requireNotNull(call.argument<Number>("request")).toInt()
+                    val shouldTrackSeek = active.playbackState != Player.STATE_IDLE
+                    if (shouldTrackSeek) {
+                        seekInFlight = true
+                        val token = seekToken
+                        try {
+                            active.seekTo(target)
+                        } catch (error: Exception) {
+                            resetSeekingState()
+                            publish()
+                            throw error
+                        }
+                        handler.postDelayed(seekIndicatorRunnable, 150)
+                        val looper = active.playbackLooper
+                        if (looper.thread.isAlive) {
+                            val looperHandler = Handler(looper)
+                            val posted = looperHandler.post {
+                                val postedSecond = looperHandler.post {
+                                    handler.post {
+                                        if (seekToken == token && player === active) {
+                                            seekAcked = true
+                                            maybeClearSeeking(active)
+                                            publish()
+                                        }
+                                    }
+                                }
+                                if (!postedSecond) {
+                                    handler.post {
+                                        if (seekToken == token) {
+                                            resetSeekingState()
+                                            publish()
+                                        }
+                                    }
+                                }
+                            }
+                            if (!posted) resetSeekingState()
+                        } else {
+                            resetSeekingState()
+                        }
+                    } else {
+                        active.seekTo(target)
+                    }
                     publish()
                 }
                 "setSpeed" -> {
@@ -325,14 +456,16 @@ class MainActivity : FlutterFragmentActivity() {
                 "setSubtitle" -> {
                     requireNotNull(active)
                     val id = requireNotNull(call.argument<String>("id"))
+                    val forceReload = call.argument<Boolean>("forceReload") == true
                     val alreadyLoaded = loadedSubtitles.containsKey(id)
                     subtitlesEnabled = true
                     activeSubtitleId = id
-                    if (!alreadyLoaded) {
+                    if (!alreadyLoaded || forceReload) {
                         val item = requireNotNull(baseItem)
-                        val position = active.currentPosition
+                        val position = active.currentPosition.coerceAtLeast(0L)
                         val playing = active.playWhenReady
-                        requireNotNull(registerSubtitle(call.arguments as? Map<*, *>))
+                        requireNotNull(registerSubtitle(call.arguments as? Map<*, *>, overwrite = forceReload))
+                        resetSeekingState()
                         lastError = null
                         active.setMediaItem(
                             item.buildUpon().setSubtitleConfigurations(loadedSubtitles.values.toList()).build(),
@@ -342,7 +475,94 @@ class MainActivity : FlutterFragmentActivity() {
                         active.playWhenReady = playing
                     }
                     selectTextTracks(active, true, id)
-                    result.success(!alreadyLoaded)
+                    result.success(!alreadyLoaded || forceReload)
+                    return
+                }
+                "getAudioTracks" -> {
+                    val tracks = active?.currentTracks ?: Tracks.EMPTY
+                    val hasOverride = active?.trackSelectionParameters?.overrides?.values
+                        ?.any { it.type == C.TRACK_TYPE_AUDIO } == true
+                    val list = ArrayList<Map<String, Any?>>()
+                    for ((groupIndex, group) in tracks.groups.withIndex()) {
+                        if (group.type != C.TRACK_TYPE_AUDIO) continue
+                        for (trackIndex in 0 until group.length) {
+                            val format = group.getTrackFormat(trackIndex)
+                            list.add(mapOf(
+                                "mediaGeneration" to mediaGeneration,
+                                "groupIndex" to groupIndex,
+                                "trackIndex" to trackIndex,
+                                "id" to format.id,
+                                "language" to format.language,
+                                "label" to format.label,
+                                "channels" to format.channelCount.takeIf { it != Format.NO_VALUE && it > 0 },
+                                "bitrate" to format.bitrate.takeIf { it != Format.NO_VALUE && it > 0 },
+                                "sampleRate" to format.sampleRate.takeIf { it != Format.NO_VALUE && it > 0 },
+                                "codec" to (format.codecs ?: format.sampleMimeType),
+                                "selected" to group.isTrackSelected(trackIndex),
+                                "supported" to group.isTrackSupported(trackIndex),
+                                "override" to hasOverride
+                            ))
+                        }
+                    }
+                    result.success(list)
+                    return
+                }
+                "setAudioTrack" -> {
+                    requireNotNull(active)
+                    val args = call.arguments
+                    val clearOverride = args == null ||
+                        (args is Number && args.toInt() < 0) ||
+                        (args is Map<*, *> && args["auto"] == true)
+                    if (clearOverride) {
+                        active.trackSelectionParameters = active.trackSelectionParameters.buildUpon()
+                            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                            .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                            .build()
+                        result.success(true)
+                        return
+                    }
+                    if (args !is Map<*, *>) {
+                        result.success(false)
+                        return
+                    }
+                    val expectedGeneration = (args["mediaGeneration"] as? Number)?.toInt()
+                    if (expectedGeneration != null && expectedGeneration != mediaGeneration) {
+                        result.success(false)
+                        return
+                    }
+                    val groupIndex = (args["groupIndex"] as? Number)?.toInt()
+                    val trackIndex = (args["trackIndex"] as? Number)?.toInt()
+                    val groups = active.currentTracks.groups
+                    if (groupIndex == null || trackIndex == null || groupIndex !in groups.indices) {
+                        result.success(false)
+                        return
+                    }
+                    val group = groups[groupIndex]
+                    if (group.type != C.TRACK_TYPE_AUDIO ||
+                        trackIndex !in 0 until group.length ||
+                        !group.isTrackSupported(trackIndex)
+                    ) {
+                        result.success(false)
+                        return
+                    }
+                    val format = group.getTrackFormat(trackIndex)
+                    val expectedChannels = (args["channels"] as? Number)?.toInt()
+                    val actualChannels = format.channelCount.takeIf { it != Format.NO_VALUE && it > 0 }
+                    val matchesSnapshot =
+                        (!args.containsKey("id") || (args["id"] as? String).orEmpty() == format.id.orEmpty()) &&
+                        (!args.containsKey("label") || (args["label"] as? String).orEmpty() == format.label.orEmpty()) &&
+                        (!args.containsKey("language") || (args["language"] as? String).orEmpty() == format.language.orEmpty()) &&
+                        (!args.containsKey("channels") || expectedChannels == actualChannels)
+                    if (!matchesSnapshot) {
+                        result.success(false)
+                        return
+                    }
+                    active.trackSelectionParameters = active.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                        .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                        .addOverride(TrackSelectionOverride(group.mediaTrackGroup, listOf(trackIndex)))
+                        .build()
+                    result.success(true)
                     return
                 }
                 "enterFullscreen" -> fullscreen(true)
@@ -430,6 +650,23 @@ class MainActivity : FlutterFragmentActivity() {
         }
     }
 
+    private fun detectDecodeCapabilities(): String {
+        val caps = LinkedHashSet<String>()
+        val decoders = MediaCodecSelector.DEFAULT.getDecoderInfos(MimeTypes.VIDEO_H265, false, false)
+        for (info in decoders) {
+            if (!info.hardwareAccelerated) continue
+            caps.add("hevc")
+            caps.add("hev1")
+            for (profile in info.profileLevels) {
+                if (profile.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 ||
+                    profile.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10) {
+                    caps.add("hevc10")
+                }
+            }
+        }
+        return caps.joinToString(",")
+    }
+
     private fun applySubtitleStyle(view: PlayerView) {
         view.subtitleView?.apply {
             setApplyEmbeddedStyles(false)
@@ -449,11 +686,13 @@ class MainActivity : FlutterFragmentActivity() {
         player?.setPlaybackSpeed(normalSpeed)
     }
 
-    private fun registerSubtitle(args: Map<*, *>?): MediaItem.SubtitleConfiguration? {
+    private fun registerSubtitle(args: Map<*, *>?, overwrite: Boolean = false): MediaItem.SubtitleConfiguration? {
         val id = args?.get("id") as? String
         val content = args?.get("text") as? String
         if (id == null || content == null) return null
-        loadedSubtitles[id]?.let { return it }
+        if (!overwrite) {
+            loadedSubtitles[id]?.let { return it }
+        }
         val encoded = Base64.encodeToString(content.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
         val uri = Uri.parse("data:text/vtt;base64,$encoded")
         val config = MediaItem.SubtitleConfiguration.Builder(uri)
@@ -537,9 +776,12 @@ class MainActivity : FlutterFragmentActivity() {
         if (player != null) PlaybackService.current?.allowedSubtitleUris = emptySet()
         player = null
         baseItem = null
+        mediaGeneration++
         loadedSubtitles.clear()
         activeSubtitleId = null
         subtitlesEnabled = true
+        handler.removeCallbacks(pendingPipExitPause)
+        resetSeekingState()
         seekRequest = 0
         lastError = null
         decoderName = ""
@@ -559,12 +801,18 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun onPictureInPictureModeChanged(inPip: Boolean, configuration: Configuration) {
         super.onPictureInPictureModeChanged(inPip, configuration)
+        handler.removeCallbacks(pendingPipExitPause)
         if (inPip) restoreBoostSpeed()
-        if (!inPip && !background && !hasWindowFocus()) player?.pause()
+        if (!inPip && !background &&
+            (activityStopped || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))) {
+            handler.postDelayed(pendingPipExitPause, 100)
+        }
         publish()
     }
 
     override fun onStop() {
+        activityStopped = true
+        handler.removeCallbacks(pendingPipExitPause)
         restoreBoostSpeed()
         if (!background && !isInPictureInPictureMode) player?.pause()
         super.onStop()
@@ -572,6 +820,7 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun onDestroy() {
         handler.removeCallbacks(tick)
+        handler.removeCallbacks(pendingPipExitPause)
         release()
         super.onDestroy()
     }

@@ -752,4 +752,473 @@ void main() {
       expect(await repo.pendingSyncCount(), 0);
     },
   );
+
+  test('旧版 Peach 忽略 state=seen 返回全量片库时，仅认 feedback==seen 并自愈误标而不误推服务端', () async {
+    final posts = <String>[];
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+
+    server.listen((request) async {
+      final path = request.uri.path;
+      final q = request.uri.queryParameters;
+      request.response.headers.contentType = ContentType.json;
+      if (request.method == 'GET') {
+        if (path == '/api/wants') {
+          request.response.write(jsonEncode({'ok': true, 'items': []}));
+        } else if (path == '/api/items' && q['state'] == 'later') {
+          // Simulate server returning unfiltered items with watch_later flag.
+          request.response.write(
+            jsonEncode({
+              'items': [
+                {'id': 1, 'name': '真稍后再看', 'watch_later': 1},
+                {'id': 2, 'name': '未加稍后再看', 'watch_later': 0},
+              ],
+              'has_more': false,
+            }),
+          );
+        } else if (path == '/api/items' && q['state'] == 'seen') {
+          // Simulate older Peach ignoring state=seen and returning full library!
+          request.response.write(
+            jsonEncode({
+              'items': [
+                {
+                  'id': 1,
+                  'name': '真实已看作品',
+                  'duration': 3600,
+                  'feedback': 'seen',
+                },
+                {
+                  'id': 2,
+                  'name': '未看且有续播进度作品',
+                  'duration': 3600,
+                  'feedback': null,
+                },
+                {'id': 3, 'name': '未看作品', 'duration': 3600, 'feedback': ''},
+              ],
+              'has_more': false,
+            }),
+          );
+        } else if (path == '/api/player/recent') {
+          // Remote has a NEWER resume position (2400s) for Asset 2 than local's old 1800s (ts=100).
+          request.response.write(
+            jsonEncode({
+              'items': [
+                {
+                  'kind': 'item',
+                  'id': 2,
+                  'name': '未看且有续播进度作品',
+                  'duration': 3600,
+                  'position': {'seconds': 2400, 'updated_at': 500000},
+                },
+              ],
+            }),
+          );
+        } else if (path == '/api/item') {
+          final id = int.parse(q['id']!);
+          request.response.write(
+            jsonEncode({
+              'id': id,
+              'name': '作品 $id',
+              'feedback': id == 1 ? 'seen' : null,
+              'watch_later': id == 1,
+            }),
+          );
+        } else {
+          request.response.write(jsonEncode({'ok': true}));
+        }
+      } else {
+        posts.add('${request.method} $path?${request.uri.query}');
+        request.response.write(jsonEncode({'ok': true}));
+      }
+      await request.response.close();
+    });
+
+    final api = PeachApi(ServerAddress('127.0.0.1', server.port), 'token');
+    final db = PeachDatabase(NativeDatabase.memory());
+    var watchedNotified = 0;
+    addTearDown(api.close);
+    addTearDown(db.close);
+    final repo = Repository(api, db, onWatchedChanged: () => watchedNotified++);
+    addTearDown(repo.dispose);
+
+    // Simulate device previously synced & polluted by unfiltered state=seen:
+    // Asset 2 had old resume position 1800000ms (updated_at=100) but finished was wrongly flipped to 1;
+    // Asset 3 was wrongly inserted with finished=1.
+    await db.setSetting('last_sync_at', '1700000000000');
+    await db.customStatement(
+      'INSERT INTO playback_progress VALUES (2, 1800000, 3600000, 1, 100)',
+    );
+    await db.customStatement(
+      'INSERT INTO playback_progress VALUES (3, 0, 3600000, 1, 100)',
+    );
+    await db.customStatement('INSERT INTO saved_works VALUES (?,?,?)', [
+      'later',
+      '2',
+      '误标稍后再看',
+    ]);
+
+    await repo.setSyncEnabled(true);
+    final report = await repo.syncWithPeach();
+
+    expect(report.failedWrites, 0);
+    // Only Asset 1 (feedback=='seen') is watched; Asset 2 & 3 self-healed to unwatched!
+    expect(await repo.isWatched(1), isTrue);
+    expect(await repo.isWatched(2), isFalse);
+    expect(await repo.isWatched(3), isFalse);
+    // Because self-heal preserved Asset 2's old updated_at=100, fresher remote 2400s wins
+    // and old 1800s is NOT pushed back to /api/player/memory for item:2!
+    expect(await repo.position(2), 2400000);
+    expect(
+      posts.where(
+        (p) => p.contains('/api/player/memory') && p.contains('item%3A2'),
+      ),
+      isEmpty,
+    );
+    // Watch-later only keeps Asset 1 (watch_later==1); Asset 2 self-healed!
+    expect(await repo.savedKeys('later'), {'1'});
+    // Must NOT push bogus POST /api/feedback or POST /api/watch-later back to NAS!
+    expect(posts.where((p) => p.contains('/api/feedback')), isEmpty);
+    expect(posts.where((p) => p.contains('/api/watch-later')), isEmpty);
+    expect(watchedNotified, greaterThanOrEqualTo(1));
+
+    // Disable sync -> watch Asset 3 locally -> re-enable sync:
+    // Turning sync OFF cleared last_sync_at, so Asset 3 MUST NOT be cleared and MUST push!
+    await repo.setSyncEnabled(false);
+    await repo.setWatched(3, true, duration: 3600000);
+    await repo.setSyncEnabled(true);
+    final afterReenable = await repo.syncWithPeach();
+    expect(afterReenable.failedWrites, 0);
+    expect(await repo.isWatched(3), isTrue);
+    expect(posts.where((p) => p.contains('/api/feedback')), isNotEmpty);
+  });
+
+  test('旧版未过滤分页超过 10 页截断时，跳过无 outbox 依据的批量补推', () async {
+    final posts = <String>[];
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+
+    server.listen((request) async {
+      final path = request.uri.path;
+      final q = request.uri.queryParameters;
+      request.response.headers.contentType = ContentType.json;
+      if (request.method == 'GET') {
+        if (path == '/api/items' && q['state'] == 'seen') {
+          final offset = int.tryParse(q['offset'] ?? '0') ?? 0;
+          request.response.write(
+            jsonEncode({
+              'items': [
+                {'id': offset + 1, 'name': '未看条目', 'feedback': null},
+              ],
+              'has_more': true,
+            }),
+          );
+        } else {
+          request.response.write(jsonEncode({'items': [], 'has_more': false}));
+        }
+      } else {
+        posts.add('${request.method} $path?${request.uri.query}');
+        request.response.write(jsonEncode({'ok': true}));
+      }
+      await request.response.close();
+    });
+
+    final api = PeachApi(ServerAddress('127.0.0.1', server.port), 'token');
+    final db = PeachDatabase(NativeDatabase.memory());
+    addTearDown(api.close);
+    addTearDown(db.close);
+    final repo = Repository(api, db);
+    addTearDown(repo.dispose);
+
+    // Seed an asset beyond page 10 (>2000) with finished=1 and no outbox.
+    await db.setSetting('last_sync_at', '1700000000000');
+    await db.customStatement(
+      'INSERT INTO playback_progress VALUES (9999, 0, 3600000, 1, 100)',
+    );
+
+    await repo.setSyncEnabled(true);
+    final report = await repo.syncWithPeach();
+    expect(report.failedWrites, 0);
+    expect(posts.where((p) => p.contains('/api/feedback')), isEmpty);
+  });
+
+  test('记一次高潮支持本地离线累计、撤销合并、双向同步及 v5→v6 迁移与清缓存保留', () async {
+    var serverO = 2;
+    final feedbackKinds = <String>[];
+    var offline = true;
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+
+    server.listen((request) async {
+      final path = request.uri.path;
+      final q = request.uri.queryParameters;
+      request.response.headers.contentType = ContentType.json;
+      if (offline) {
+        request.response.statusCode = HttpStatus.serviceUnavailable;
+        request.response.write(jsonEncode({'error': 'offline'}));
+        await request.response.close();
+        return;
+      }
+      if (request.method == 'GET') {
+        if (path == '/api/items' && q['state'] == 'flagged') {
+          request.response.write(
+            jsonEncode({
+              'items': [
+                {'id': 50, 'name': '远端高潮作品', 'o_count': serverO},
+                {'id': 51, 'name': '其他远端高潮', 'o_count': 4},
+              ],
+              'has_more': false,
+            }),
+          );
+        } else if (path == '/api/item') {
+          final id = int.parse(q['id']!);
+          request.response.write(
+            jsonEncode({'id': id, 'name': '作品 $id', 'o_count': serverO}),
+          );
+        } else {
+          request.response.write(jsonEncode({'items': [], 'has_more': false}));
+        }
+      } else if (request.method == 'POST' && path == '/api/feedback') {
+        final body = object(
+          jsonDecode(await utf8.decoder.bind(request).join()),
+        );
+        final kind = string(body['kind']);
+        feedbackKinds.add(kind);
+        if (kind == 'o') serverO++;
+        if (kind == 'o-undo' && serverO > 0) serverO--;
+        request.response.write(jsonEncode({'ok': true, 'o_count': serverO}));
+      } else {
+        request.response.write(jsonEncode({'ok': true}));
+      }
+      await request.response.close();
+    });
+
+    // Verify v5 -> v6 migration adds asset_climax cleanly.
+    final db = PeachDatabase(
+      NativeDatabase.memory(
+        setup: (raw) {
+          for (final sql in [
+            ...PeachDatabase.baseSchema,
+            ...PeachDatabase.secondSchema,
+            PeachDatabase.images,
+            ...PeachDatabase.fourthSchema,
+            ...PeachDatabase.fifthSchema,
+          ]) {
+            raw.execute(sql);
+          }
+          raw.execute('PRAGMA user_version = 5');
+        },
+      ),
+    );
+    final api = PeachApi(ServerAddress('127.0.0.1', server.port), 'token');
+    var climaxNotified = 0;
+    addTearDown(api.close);
+    addTearDown(db.close);
+    final repo = Repository(api, db, onClimaxChanged: () => climaxNotified++);
+    addTearDown(repo.dispose);
+
+    // Disallow 'dislike' / 'dispose' even with sync enabled; allow 'o' and 'o-undo'.
+    expect(
+      PeachApi.validateWrite('POST', '/api/feedback', {'kind': 'o'}),
+      isNull,
+    );
+    expect(
+      PeachApi.validateWrite('POST', '/api/feedback', {'kind': 'o-undo'}),
+      isNull,
+    );
+    expect(
+      PeachApi.validateWrite('POST', '/api/feedback', {'kind': 'dislike'}),
+      isNotNull,
+    );
+    expect(
+      PeachApi.validateWrite('POST', '/api/feedback', {'kind': 'dispose'}),
+      isNotNull,
+    );
+
+    await repo.setSyncEnabled(true);
+    // Offline: +1, +1, -1 -> local count 1, net outbox delta +1.
+    expect(await repo.recordClimax(50, delta: 1), 1);
+    expect(await repo.recordClimax(50, delta: 1), 2);
+    expect(await repo.recordClimax(50, delta: -1), 1);
+    expect(climaxNotified, greaterThanOrEqualTo(3));
+
+    // clearCache must preserve personal asset_climax records!
+    await db.clearCache();
+    expect(await repo.climaxCount(50), 1);
+
+    // Reconnect and sync -> replays net +1 (serverO 2 -> 3), aligns local 50 to 3, and pulls 51 (count 4).
+    offline = false;
+    final report = await repo.syncWithPeach();
+    expect(report.failedWrites, 0);
+    expect(feedbackKinds, ['o']);
+    expect(await repo.climaxCount(50), 3);
+    expect(await repo.climaxCount(51), 4);
+    expect(await repo.pendingSyncCount(), 0);
+  });
+
+  test('高潮 +1 在途时撤销会自动补发 o-undo，响应断连重试不会双倍计数', () async {
+    var serverO = 0;
+    final feedbackKinds = <String>[];
+    final holdFirstO = Completer<void>();
+    final firstOArrived = Completer<void>();
+    var dropNextFeedback = false;
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+
+    server.listen((request) async {
+      final path = request.uri.path;
+      final q = request.uri.queryParameters;
+      if (request.method == 'POST' && path == '/api/feedback') {
+        final body = object(
+          jsonDecode(await utf8.decoder.bind(request).join()),
+        );
+        final kind = string(body['kind']);
+        feedbackKinds.add(kind);
+        if (kind == 'o') serverO++;
+        if (kind == 'o-undo' && serverO > 0) serverO--;
+        if (dropNextFeedback) {
+          dropNextFeedback = false;
+          // Server committed increment, then dropped socket before replying!
+          final socket = await request.response.detachSocket(
+            writeHeaders: false,
+          );
+          socket.destroy();
+          return;
+        }
+        if (feedbackKinds.length == 1) {
+          firstOArrived.complete();
+          await holdFirstO.future;
+        }
+        request.response.headers.contentType = ContentType.json;
+        request.response.write(jsonEncode({'ok': true, 'o_count': serverO}));
+        await request.response.close();
+        return;
+      }
+      request.response.headers.contentType = ContentType.json;
+      if (path == '/api/item') {
+        final id = int.parse(q['id']!);
+        request.response.write(
+          jsonEncode({'id': id, 'name': '作品 $id', 'o_count': serverO}),
+        );
+      } else if (path == '/api/items' && q['state'] == 'flagged') {
+        request.response.write(
+          jsonEncode({
+            'items': serverO > 0
+                ? [
+                    {'id': 60, 'name': '作品 60', 'o_count': serverO},
+                  ]
+                : [],
+            'has_more': false,
+          }),
+        );
+      } else {
+        request.response.write(jsonEncode({'items': [], 'has_more': false}));
+      }
+      await request.response.close();
+    });
+
+    final api = PeachApi(ServerAddress('127.0.0.1', server.port), 'token');
+    final db = PeachDatabase(NativeDatabase.memory());
+    addTearDown(api.close);
+    addTearDown(db.close);
+    final repo = Repository(api, db);
+    addTearDown(repo.dispose);
+
+    await repo.setSyncEnabled(true);
+
+    // P1 #1: Tap +1, wait until POST o is in flight, tap undo -1, then release POST o.
+    expect(await repo.recordClimax(60, delta: 1), 1);
+    await firstOArrived.future;
+    expect(await repo.recordClimax(60, delta: -1), 0);
+    holdFirstO.complete();
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+
+    // Must have sent compensating o-undo so both local and server end at 0!
+    expect(feedbackKinds, ['o', 'o-undo']);
+    expect(serverO, 0);
+    expect(await repo.climaxCount(60), 0);
+    expect(await repo.pendingSyncCount(), 0);
+
+    // P1 #2: Server commits +1 (0 -> 1) then drops connection before response.
+    // User also taps +1 AGAIN before next sync -> reconciling ambiguous step MUST NOT
+    // re-send the ambiguous first +1, MUST preserve the second +1, ending cleanly at 2!
+    dropNextFeedback = true;
+    expect(await repo.recordClimax(60, delta: 1), 1);
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    expect(serverO, 1);
+
+    // Extra +1 tapped while first write is ambiguous.
+    expect(await repo.recordClimax(60, delta: 1), 2);
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+
+    // After reconciling ambiguous step (GET -> 1) + flushing remaining +1 -> server == 2, local == 2!
+    final report = await repo.syncWithPeach();
+    expect(report.failedWrites, 0);
+    expect(serverO, 2);
+    expect(await repo.climaxCount(60), 2);
+    expect(await repo.pendingSyncCount(), 0);
+  });
+
+  test('远端高潮归零可同步清理，首次补传超过 20 次分批续传不丢差额', () async {
+    var serverO70 = 0;
+    var serverO71 = 0;
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+
+    server.listen((request) async {
+      final path = request.uri.path;
+      final q = request.uri.queryParameters;
+      request.response.headers.contentType = ContentType.json;
+      if (request.method == 'POST' && path == '/api/feedback') {
+        final body = object(
+          jsonDecode(await utf8.decoder.bind(request).join()),
+        );
+        final id = integer(body['id']);
+        final kind = string(body['kind']);
+        if (id == 71 && kind == 'o') serverO71++;
+        request.response.write(
+          jsonEncode({'ok': true, 'o_count': id == 71 ? serverO71 : serverO70}),
+        );
+      } else if (path == '/api/item') {
+        final id = int.parse(q['id']!);
+        request.response.write(
+          jsonEncode({
+            'id': id,
+            'name': '作品 $id',
+            'o_count': id == 71 ? serverO71 : serverO70,
+          }),
+        );
+      } else {
+        request.response.write(jsonEncode({'items': [], 'has_more': false}));
+      }
+      await request.response.close();
+    });
+
+    final api = PeachApi(ServerAddress('127.0.0.1', server.port), 'token');
+    final db = PeachDatabase(NativeDatabase.memory());
+    addTearDown(api.close);
+    addTearDown(db.close);
+    final repo = Repository(api, db);
+    addTearDown(repo.dispose);
+
+    // P2 #4: Previously synced local count 1 omitted from strict empty `flagged` list -> verified zero via /api/item.
+    await db.setSetting('last_sync_at', '1700000000000');
+    await db.customStatement('INSERT INTO asset_climax VALUES (70, 1, 100)');
+    await repo.setSyncEnabled(true);
+    await repo.syncWithPeach();
+    expect(await repo.climaxCount(70), 0);
+
+    // P2 #5: Sync disabled, local records 23 -> re-enable sync -> 2 sync passes upload all 23 without losing 3!
+    await repo.setSyncEnabled(false);
+    await db.customStatement(
+      'INSERT OR REPLACE INTO asset_climax VALUES (71, 23, 200)',
+    );
+    await repo.setSyncEnabled(true);
+    await repo.syncWithPeach();
+    expect(serverO71, 20);
+    expect(await repo.pendingSyncCount(), 1);
+    await repo.syncWithPeach();
+    expect(serverO71, 23);
+    expect(await repo.climaxCount(71), 23);
+    expect(await repo.pendingSyncCount(), 0);
+  });
 }

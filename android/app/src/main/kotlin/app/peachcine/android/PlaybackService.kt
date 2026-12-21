@@ -83,13 +83,17 @@ class PlaybackService : MediaSessionService() {
                     else -> codecs.sortedByDescending { it.hardwareAccelerated }
                 }
             }
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
         val replacement = ExoPlayer.Builder(this, renderers)
             .setLoadControl(androidx.media3.exoplayer.DefaultLoadControl.Builder()
-                .setBufferDurationsMs(30000, 50000, 1500, 5000)
+                .setBufferDurationsMs(30000, 60000, 2000, 4000)
                 .setBackBuffer(5000, true)
                 .build())
             .setMediaSourceFactory(DefaultMediaSourceFactory(guarded))
-            .setAudioAttributes(AudioAttributes.DEFAULT, true)
+            .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_LOCAL)
             .build()

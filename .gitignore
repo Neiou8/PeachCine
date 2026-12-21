@@ -48,8 +48,35 @@ app.*.map.json
 # Widget Preview related
 .widget_preview/
 
-# Build outputs
+# Build outputs & caches
 *.apk
+*.aab
+*.apks
+*.idsig
+.kotlin/
+.gradle/
+.cxx/
+.vscode/
+.claude/
+.codex/
+
+# Signing material & local config (never commit)
+*.jks
+*.keystore
+*.p12
+*.dpapi
+key.properties
+*-signing.properties
+local.properties
+.env
+.env.*
+
+# Temporary / test artefacts
+*.tmp
+*.bak
+/tmp/
+/screenshots/
+/test-results/
 
 # Non-app workspace, AI agent, dev docs & design draft files
 AGENTS.md
@@ -60,6 +87,3 @@ PROJECT-MANIFEST.json
 docs/
 design-system/
 assets/branding/
-
-
-README.md

@@ -85,11 +85,13 @@ class AssetDetail {
       tags = objects(json['tags']).map((row) => string(row['k'])).toList(),
       samples = objects(
         json['sample_images'],
-      ).map((row) => integer(row['n'])).whereType<int>().toList();
+      ).map((row) => integer(row['n'])).whereType<int>().toList(),
+      oCount = (integer(json['o_count']) ?? 0).clamp(0, 1 << 30);
   final Asset asset;
   final List<Person> performers;
   final List<String> performerNames, series, tags;
   final List<int> samples;
+  final int oCount;
 }
 
 class Person {
@@ -216,4 +218,26 @@ class SubtitleTrack {
       playable = flag(row['playable']);
   final String id, name, path, fileName, format, note;
   final bool playable;
+}
+
+class ServerVersionInfo {
+  const ServerVersionInfo({
+    required this.currentVersion,
+    this.latestVersion,
+    this.updateState = 'unchecked',
+    this.installation = '',
+    this.readOnly = false,
+  });
+
+  final String currentVersion;
+  final String? latestVersion;
+  final String updateState;
+  final String installation;
+  final bool readOnly;
+
+  bool get hasUpdate =>
+      updateState == 'available' &&
+      latestVersion != null &&
+      latestVersion!.isNotEmpty &&
+      latestVersion != currentVersion;
 }

@@ -17,13 +17,31 @@ import 'models.dart';
 const offlineMessage = '请确认已连接家庭 Wi-Fi 或 VPN，且地址可访问';
 
 class PeachFailure implements Exception {
-  const PeachFailure(this.message, {this.status, this.offline = false});
+  const PeachFailure(
+    this.message, {
+    this.status,
+    this.offline = false,
+    this.uncertain = false,
+  });
   final String message;
   final int? status;
   final bool offline;
+  final bool uncertain;
   @override
   String toString() => message;
 }
+
+bool _isUncertainWriteDrop(DioException error) {
+  if (error.type == DioExceptionType.receiveTimeout) return true;
+  if (error.error is HttpException) return true;
+  final msg = '${error.error ?? error.message ?? ''}'.toLowerCase();
+  return msg.contains('connection closed') ||
+      msg.contains('connection reset') ||
+      msg.contains('broken pipe');
+}
+
+int? _nonNegativeInt(Object? value) =>
+    value is int && value >= 0 ? value : null;
 
 class PeachApi {
   PeachApi(this.server, String token)
@@ -76,7 +94,7 @@ class PeachApi {
       final uri = server.resolve(path);
       if (uri.path == '/api/configuration' ||
           uri.path.startsWith('/api/configuration/')) {
-        throw const PeachFailure('该接口不属于桃匣的访问范围');
+        throw const PeachFailure('该接口不属于 PeachCine 的访问范围');
       }
       return (await _dio.getUri<T>(
         params.isEmpty
@@ -115,21 +133,24 @@ class PeachApi {
     final body = data is Map ? data : null;
     if (method == 'POST') {
       if (!_allowedPostPaths.contains(path)) {
-        return '该写入接口不在桃匣的观影同步范围内';
+        return '该写入接口不在 PeachCine 的观影同步范围内';
       }
-      if (path == '/api/feedback' && body?['kind'] != 'seen') {
-        return '该反馈操作不在桃匣的观影同步范围内';
+      if (path == '/api/feedback' &&
+          body?['kind'] != 'seen' &&
+          body?['kind'] != 'o' &&
+          body?['kind'] != 'o-undo') {
+        return '该反馈操作不在 PeachCine 的观影同步范围内';
       }
       if (path == '/api/wants' &&
           body?['action'] != 'add' &&
           body?['action'] != 'remove') {
-        return '该想要操作不在桃匣的观影同步范围内';
+        return '该想要操作不在 PeachCine 的观影同步范围内';
       }
       return null;
     }
     if (method == 'PUT') {
       if (!_allowedPutPaths.contains(path)) {
-        return '该写入接口不在桃匣的观影同步范围内';
+        return '该写入接口不在 PeachCine 的观影同步范围内';
       }
       return null;
     }
@@ -186,7 +207,11 @@ class PeachApi {
         401 => const PeachFailure('Token 无效，请在设置中重新填写', status: 401),
         404 => const PeachFailure('服务端没有找到该资源', status: 404),
         409 => const PeachFailure('Peach 当前为只读模式，已保留在本机', status: 409),
-        null => const PeachFailure(offlineMessage, offline: true),
+        null => PeachFailure(
+          offlineMessage,
+          offline: true,
+          uncertain: _isUncertainWriteDrop(error),
+        ),
         _ => PeachFailure(
           'Peach 同步失败（HTTP $status）',
           status: status,
@@ -224,6 +249,7 @@ final connectionProvider = AsyncNotifierProvider<Connection, PeachApi?>(
 );
 final watchedVersionProvider = StateProvider<int>((_) => 0);
 final savedVersionProvider = StateProvider<int>((_) => 0);
+final climaxVersionProvider = StateProvider<int>((_) => 0);
 
 final repoProvider = Provider<Repository>((ref) {
   final repo = Repository(
@@ -231,6 +257,7 @@ final repoProvider = Provider<Repository>((ref) {
     ref.watch(dbProvider),
     onWatchedChanged: () => ref.read(watchedVersionProvider.notifier).state++,
     onSavedChanged: () => ref.read(savedVersionProvider.notifier).state++,
+    onClimaxChanged: () => ref.read(climaxVersionProvider.notifier).state++,
   );
   ref.onDispose(repo.dispose);
   return repo;
@@ -335,6 +362,8 @@ class SyncReport {
     this.pushedWants = 0,
     this.pulledProgress = 0,
     this.pushedProgress = 0,
+    this.pulledClimax = 0,
+    this.pushedClimax = 0,
     this.pushedPlays = 0,
     this.failedWrites = 0,
     this.readOnly = false,
@@ -348,26 +377,40 @@ class SyncReport {
       pushedWants,
       pulledProgress,
       pushedProgress,
+      pulledClimax,
+      pushedClimax,
       pushedPlays,
       failedWrites;
   final bool readOnly;
 
   int get pulledTotal =>
-      pulledWatched + pulledLater + pulledWants + pulledProgress;
+      pulledWatched + pulledLater + pulledWants + pulledProgress + pulledClimax;
   int get pushedTotal =>
-      pushedWatched + pushedLater + pushedWants + pushedProgress + pushedPlays;
+      pushedWatched +
+      pushedLater +
+      pushedWants +
+      pushedProgress +
+      pushedClimax +
+      pushedPlays;
 }
 
-enum _WriteOutcome { ok, pending, readOnly, cancelled, failed }
+enum _WriteOutcome { ok, pending, readOnly, cancelled, failed, uncertain }
 
 class Repository {
-  Repository(this.api, this.db, {this.onWatchedChanged, this.onSavedChanged}) {
+  Repository(
+    this.api,
+    this.db, {
+    this.onWatchedChanged,
+    this.onSavedChanged,
+    this.onClimaxChanged,
+  }) {
     api.writeGate = () => !_disposed && (_syncEnabledCache ?? false);
   }
   final PeachApi api;
   final PeachDatabase db;
   final void Function()? onWatchedChanged;
   final void Function()? onSavedChanged;
+  final void Function()? onClimaxChanged;
 
   static const _maxCachedImages = 120;
   static const _maxMissingImages = 500;
@@ -384,8 +427,11 @@ class Repository {
   int _localRev = 0;
   int _outboxSeq = 0;
   CancelToken? _syncCancelToken;
+  Future<SyncReport>? _activeSync;
+  int _activeSyncEpoch = -1;
   final Map<String, Future<void>> _entityQueues = {};
   final Map<String, int> _entityMutatedRev = {};
+  final Set<String> _inFlightClimaxKeys = {};
 
   void _markMutated(String domain, String entityKey) {
     _entityMutatedRev['$domain:$entityKey'] = ++_localRev;
@@ -420,6 +466,7 @@ class Repository {
     } else {
       _syncCancelToken?.cancel('sync_disabled');
       _syncCancelToken = null;
+      await db.setSetting('last_sync_at', '');
     }
     await db.setSetting('peach_sync', '$enabled');
   }
@@ -667,6 +714,7 @@ class Repository {
         'sample_images': objects(
           data['sample_images'],
         ).map((row) => {'n': integer(row['n'])}).toList(),
+        'o_count': (integer(data['o_count']) ?? 0).clamp(0, 1 << 30),
       };
       await db.customStatement(
         'INSERT OR REPLACE INTO item_detail_cache VALUES (?,?,?)',
@@ -674,6 +722,8 @@ class Repository {
       );
       if (await isSyncEnabled()) {
         await _mirrorDetailState(id, asset, data, startRev);
+      } else if (data.containsKey('o_count')) {
+        await _seedClimaxIfAbsent(id, integer(data['o_count']) ?? 0, startRev);
       }
       return (detail: AssetDetail(asset, sanitized), cached: false);
     } on PeachFailure catch (error) {
@@ -1164,6 +1214,162 @@ class Repository {
     return _syncCancelToken = CancelToken();
   }
 
+  Future<int> climaxCount(int id) async {
+    final row = await db
+        .customSelect(
+          'SELECT count FROM asset_climax WHERE asset_id=?',
+          variables: [Variable(id)],
+        )
+        .getSingleOrNull();
+    return (row?.read<int>('count') ?? 0).clamp(0, 1 << 30);
+  }
+
+  Future<int> recordClimax(int id, {int delta = 1}) async {
+    if (delta == 0) return climaxCount(id);
+    final syncEnabled = await isSyncEnabled();
+    final key = '$id';
+    late int nextCount;
+    var appliedDelta = 0;
+    await db.transaction(() async {
+      final row = await db
+          .customSelect(
+            'SELECT count FROM asset_climax WHERE asset_id=?',
+            variables: [Variable(id)],
+          )
+          .getSingleOrNull();
+      final current = (row?.read<int>('count') ?? 0).clamp(0, 1 << 30);
+      nextCount = (current + delta).clamp(0, 1 << 30);
+      appliedDelta = nextCount - current;
+      if (appliedDelta == 0) return;
+      final now = db.now;
+      await db.customStatement(
+        'INSERT OR REPLACE INTO asset_climax (asset_id, count, updated_at) VALUES (?,?,?)',
+        [id, nextCount, now],
+      );
+      if (syncEnabled) {
+        final existing = await _readOutbox('o', key);
+        final prevDelta = integer(existing?.payload['delta']) ?? 0;
+        final ambiguousStep = integer(existing?.payload['ambiguous_step']) ?? 0;
+        final netDelta = prevDelta + appliedDelta;
+        if (netDelta == 0 &&
+            ambiguousStep == 0 &&
+            !_inFlightClimaxKeys.contains(key)) {
+          await db.customStatement(
+            'DELETE FROM sync_outbox WHERE domain=? AND entity_key=?',
+            ['o', key],
+          );
+        } else {
+          await _upsertOutbox('o', key, {
+            'delta': netDelta,
+            if (ambiguousStep != 0) 'ambiguous_step': ambiguousStep,
+          }, now);
+        }
+      }
+      _markMutated('o', key);
+    });
+    if (appliedDelta == 0) return nextCount;
+    onClimaxChanged?.call();
+    if (syncEnabled) {
+      unawaited(_flushEntity('o', key));
+    }
+    return nextCount;
+  }
+
+  Future<void> _seedClimaxIfAbsent(int id, int remoteO, int startRev) async {
+    final normalized = remoteO.clamp(0, 1 << 30);
+    if (normalized <= 0) return;
+    final key = '$id';
+    var changed = false;
+    await db.transaction(() async {
+      if (_mutatedSince('o', key, startRev)) return;
+      final row = await db
+          .customSelect(
+            'SELECT count FROM asset_climax WHERE asset_id=?',
+            variables: [Variable(id)],
+          )
+          .getSingleOrNull();
+      if (row == null) {
+        await db.customStatement(
+          'INSERT INTO asset_climax (asset_id, count, updated_at) VALUES (?,?,?)',
+          [id, normalized, db.now],
+        );
+        changed = true;
+      }
+    });
+    if (changed) onClimaxChanged?.call();
+  }
+
+  Future<ServerVersionInfo> fetchServerVersion() async {
+    String currentVersion = '';
+    String? latestVersion;
+    String updateState = 'unchecked';
+    String installation = '';
+    bool readOnly = false;
+
+    try {
+      final data = await api.json('/api/client-updates');
+      final runtime = object(data['runtime']);
+      final release = object(data['release']);
+      currentVersion = string(release['current_version']).isNotEmpty
+          ? string(release['current_version'])
+          : string(runtime['version']);
+      final latest = string(release['latest_version']).trim();
+      latestVersion = latest.isEmpty ? null : latest;
+      final state = string(release['state']).trim();
+      if (state.isNotEmpty) updateState = state;
+      installation = string(release['installation_code']).trim();
+    } catch (_) {
+      // Older Peach servers may not expose /api/client-updates; fall back to /healthz.
+    }
+
+    if (currentVersion.isEmpty) {
+      final health = await api.json('/healthz');
+      currentVersion = string(health['version']).trim();
+      readOnly = flag(health['ledger_read_only']);
+    }
+    if (currentVersion.isEmpty) {
+      throw const PeachFailure('未能读取 Peach 服务器版本');
+    }
+    return ServerVersionInfo(
+      currentVersion: currentVersion,
+      latestVersion: latestVersion,
+      updateState: updateState,
+      installation: installation,
+      readOnly: readOnly,
+    );
+  }
+
+  Future<(_WriteOutcome, Json?)> _postJsonOutcome(
+    String path,
+    Json body, {
+    required int epoch,
+  }) async {
+    if (!_canWrite(epoch)) return (_WriteOutcome.cancelled, null);
+    try {
+      final resp = await api.postJson(
+        path,
+        body,
+        cancelToken: _ensureCancelToken(),
+      );
+      return (_WriteOutcome.ok, resp);
+    } on PeachFailure catch (failure) {
+      if (!_canWrite(epoch)) return (_WriteOutcome.cancelled, null);
+      if (failure.status == 409) {
+        _serverReadOnly = true;
+        return (_WriteOutcome.readOnly, null);
+      }
+      if (failure.uncertain) {
+        return (_WriteOutcome.uncertain, null);
+      }
+      return (_WriteOutcome.failed, null);
+    } catch (_) {
+      return (
+        _canWrite(epoch) ? _WriteOutcome.failed : _WriteOutcome.cancelled,
+        null,
+      );
+    }
+  }
+
   Future<_WriteOutcome> _postOutcome(
     String path,
     Json body, {
@@ -1174,11 +1380,11 @@ class Repository {
       await api.postJson(path, body, cancelToken: _ensureCancelToken());
       return _WriteOutcome.ok;
     } on PeachFailure catch (failure) {
+      if (!_canWrite(epoch)) return _WriteOutcome.cancelled;
       if (failure.status == 409) {
         _serverReadOnly = true;
         return _WriteOutcome.readOnly;
       }
-      if (!_canWrite(epoch)) return _WriteOutcome.cancelled;
       return _WriteOutcome.failed;
     } catch (_) {
       return _canWrite(epoch) ? _WriteOutcome.failed : _WriteOutcome.cancelled;
@@ -1201,11 +1407,11 @@ class Repository {
       );
       return _WriteOutcome.ok;
     } on PeachFailure catch (failure) {
+      if (!_canWrite(epoch)) return _WriteOutcome.cancelled;
       if (failure.status == 409) {
         _serverReadOnly = true;
         return _WriteOutcome.readOnly;
       }
-      if (!_canWrite(epoch)) return _WriteOutcome.cancelled;
       return _WriteOutcome.failed;
     } catch (_) {
       return _canWrite(epoch) ? _WriteOutcome.failed : _WriteOutcome.cancelled;
@@ -1345,6 +1551,160 @@ class Repository {
               }, latest.updatedAt);
             }
           });
+        }
+      }
+      if (domain == 'o') {
+        final id = int.tryParse(entityKey);
+        if (id == null) {
+          await _clearOutboxIfUnchanged(
+            domain,
+            entityKey,
+            updatedAt,
+            rawPayload,
+          );
+          return _WriteOutcome.ok;
+        }
+        var alignedClimax = false;
+        var stepsSent = 0;
+        const maxStepsPerFlush = 20;
+        try {
+          while (stepsSent < maxStepsPerFlush) {
+            if (!_canWrite(epoch)) return _WriteOutcome.cancelled;
+            final current = await _readOutbox('o', entityKey);
+            if (current == null) {
+              return _WriteOutcome.ok;
+            }
+            final ambiguousStep =
+                integer(current.payload['ambiguous_step']) ?? 0;
+            if (ambiguousStep != 0) {
+              // Prior single step dropped with uncertain server receipt: reconcile
+              // via GET while preserving any remaining unsent delta.
+              try {
+                final item = await api.json('/api/item', {'id': '$id'});
+                if (!_canWrite(epoch)) return _WriteOutcome.cancelled;
+                final serverO = _nonNegativeInt(item['o_count']);
+                if (serverO == null) return _WriteOutcome.failed;
+                await db.transaction(() async {
+                  final latest = await _readOutbox('o', entityKey);
+                  if (latest == null) return;
+                  final remainingAfter = integer(latest.payload['delta']) ?? 0;
+                  final targetLocal = (serverO + remainingAfter).clamp(
+                    0,
+                    1 << 30,
+                  );
+                  await db.customStatement(
+                    'INSERT OR REPLACE INTO asset_climax (asset_id, count, updated_at) VALUES (?,?,?)',
+                    [id, targetLocal, db.now],
+                  );
+                  alignedClimax = true;
+                  if (remainingAfter == 0) {
+                    await _clearOutboxIfUnchanged(
+                      'o',
+                      entityKey,
+                      latest.updatedAt,
+                      latest.rawPayload,
+                    );
+                  } else {
+                    await _upsertOutbox('o', entityKey, {
+                      'delta': remainingAfter,
+                    }, latest.updatedAt);
+                  }
+                  _markMutated('o', entityKey);
+                });
+                continue;
+              } catch (_) {
+                return _canWrite(epoch)
+                    ? _WriteOutcome.failed
+                    : _WriteOutcome.cancelled;
+              }
+            }
+            final remaining = integer(current.payload['delta']) ?? 0;
+            if (remaining == 0) {
+              await _clearOutboxIfUnchanged(
+                'o',
+                entityKey,
+                current.updatedAt,
+                current.rawPayload,
+              );
+              return _WriteOutcome.ok;
+            }
+            final step = remaining > 0 ? 1 : -1;
+            _inFlightClimaxKeys.add(entityKey);
+            try {
+              final (result, resp) = await _postJsonOutcome('/api/feedback', {
+                'id': id,
+                'kind': step > 0 ? 'o' : 'o-undo',
+              }, epoch: epoch);
+              if (result == _WriteOutcome.uncertain) {
+                await db.transaction(() async {
+                  final latest = await _readOutbox('o', entityKey);
+                  if (latest == null) return;
+                  final currentDelta = integer(latest.payload['delta']) ?? step;
+                  await _upsertOutbox('o', entityKey, {
+                    'delta': currentDelta - step,
+                    'ambiguous_step': step,
+                  }, latest.updatedAt);
+                  _markMutated('o', entityKey);
+                });
+                return _WriteOutcome.failed;
+              }
+              if (result != _WriteOutcome.ok) {
+                await db.transaction(() async {
+                  final latest = await _readOutbox('o', entityKey);
+                  if (latest != null &&
+                      (integer(latest.payload['ambiguous_step']) ?? 0) == 0 &&
+                      (integer(latest.payload['delta']) ?? 0) == 0) {
+                    await _clearOutboxIfUnchanged(
+                      'o',
+                      entityKey,
+                      latest.updatedAt,
+                      latest.rawPayload,
+                    );
+                  }
+                });
+                return result;
+              }
+              stepsSent++;
+              final serverO = _nonNegativeInt(resp?['o_count']);
+              await db.transaction(() async {
+                final latest = await _readOutbox('o', entityKey);
+                final currentDelta = integer(latest?.payload['delta']) ?? step;
+                final nextDelta = currentDelta - step;
+                if (nextDelta == 0) {
+                  if (latest != null) {
+                    await _clearOutboxIfUnchanged(
+                      'o',
+                      entityKey,
+                      latest.updatedAt,
+                      latest.rawPayload,
+                    );
+                  }
+                  if (serverO != null) {
+                    final clamped = serverO.clamp(0, 1 << 30);
+                    await db.customStatement(
+                      'INSERT OR REPLACE INTO asset_climax (asset_id, count, updated_at) VALUES (?,?,?)',
+                      [id, clamped, db.now],
+                    );
+                    alignedClimax = true;
+                  }
+                  _markMutated('o', entityKey);
+                } else {
+                  await _upsertOutbox('o', entityKey, {
+                    'delta': nextDelta,
+                  }, latest?.updatedAt ?? db.now);
+                  _markMutated('o', entityKey);
+                }
+              });
+            } finally {
+              _inFlightClimaxKeys.remove(entityKey);
+            }
+          }
+          return await _readOutbox('o', entityKey) == null
+              ? _WriteOutcome.ok
+              : _WriteOutcome.pending;
+        } finally {
+          _inFlightClimaxKeys.remove(entityKey);
+          if (alignedClimax) onClimaxChanged?.call();
         }
       }
       if (domain == 'progress') {
@@ -1510,7 +1870,30 @@ class Repository {
     final key = '$id';
     var watchedChanged = false;
     var savedChanged = false;
+    var climaxChanged = false;
     await db.transaction(() async {
+      if (data.containsKey('o_count') &&
+          !_mutatedSince('o', key, startRev) &&
+          await _readOutbox('o', key) == null) {
+        final parsedO = _nonNegativeInt(data['o_count']);
+        if (parsedO != null) {
+          final remoteO = parsedO.clamp(0, 1 << 30);
+          final row = await db
+              .customSelect(
+                'SELECT count FROM asset_climax WHERE asset_id=?',
+                variables: [Variable(id)],
+              )
+              .getSingleOrNull();
+          final localO = row?.read<int>('count');
+          if (localO != remoteO && (remoteO > 0 || localO != null)) {
+            await db.customStatement(
+              'INSERT OR REPLACE INTO asset_climax (asset_id, count, updated_at) VALUES (?,?,?)',
+              [id, remoteO, db.now],
+            );
+            climaxChanged = true;
+          }
+        }
+      }
       if (data.containsKey('feedback') &&
           !_mutatedSince('watched', key, startRev) &&
           await _readOutbox('watched', key) == null) {
@@ -1562,22 +1945,69 @@ class Repository {
     if (savedChanged) {
       onSavedChanged?.call();
     }
+    if (climaxChanged) {
+      onClimaxChanged?.call();
+    }
   }
 
-  Future<List<Json>> _fetchAllStateItems(String state) async {
-    final result = <Json>[];
+  Future<({List<Json> matched, Set<int> explicitAbsentIds, bool truncated})>
+  _fetchAllStateItems(String state, {int? epoch}) async {
+    final matched = <Json>[];
+    final explicitAbsentIds = <int>{};
+    var truncated = false;
     for (int page = 0; page < 10; page++) {
+      if (epoch != null && !_canWrite(epoch)) {
+        throw const PeachFailure('Peach 同步已关闭');
+      }
       final data = await api.json('/api/items', {
         'state': state,
         'limit': '200',
         'count': '0',
         'offset': '${page * 200}',
       });
+      if (epoch != null && !_canWrite(epoch)) {
+        throw const PeachFailure('Peach 同步已关闭');
+      }
       final batch = objects(data['items']);
-      result.addAll(batch);
-      if (!flag(data['has_more']) || batch.isEmpty) break;
+      for (final row in batch) {
+        final id = row['id'];
+        if (state == 'seen' && row.containsKey('feedback')) {
+          if (string(row['feedback']) == 'seen') {
+            matched.add(row);
+          } else if (id is int) {
+            explicitAbsentIds.add(id);
+          }
+          continue;
+        }
+        if (state == 'later' && row.containsKey('watch_later')) {
+          if (flag(row['watch_later'])) {
+            matched.add(row);
+          } else if (id is int) {
+            explicitAbsentIds.add(id);
+          }
+          continue;
+        }
+        if (state == 'flagged' && row.containsKey('o_count')) {
+          final parsedO = _nonNegativeInt(row['o_count']);
+          if (parsedO == null) continue;
+          if (parsedO > 0) {
+            matched.add(row);
+          } else if (id is int) {
+            explicitAbsentIds.add(id);
+          }
+          continue;
+        }
+        matched.add(row);
+      }
+      final hasMore = flag(data['has_more']);
+      if (!hasMore || batch.isEmpty) break;
+      if (page == 9 && hasMore) truncated = true;
     }
-    return result;
+    return (
+      matched: matched,
+      explicitAbsentIds: explicitAbsentIds,
+      truncated: truncated,
+    );
   }
 
   Future<void> _cacheLibraryRows(List<Json> rows) async {
@@ -1642,7 +2072,8 @@ class Repository {
         return pulled;
       }
       if (kind == 'later') {
-        final rows = await _fetchAllStateItems('later');
+        final fetched = await _fetchAllStateItems('later');
+        final rows = fetched.matched;
         await _cacheLibraryRows(rows);
         var pulled = 0;
         await db.transaction(() async {
@@ -1680,7 +2111,37 @@ class Repository {
       throw const PeachFailure('请先开启「同步观影记录到 Peach」');
     }
     final epoch = _syncEpoch;
+    final inflight = _activeSync;
+    if (inflight != null && _activeSyncEpoch == epoch) {
+      return inflight;
+    }
+    final future = _runSyncWithPeach(epoch);
+    _activeSync = future;
+    _activeSyncEpoch = epoch;
+    try {
+      return await future;
+    } finally {
+      if (identical(_activeSync, future)) {
+        _activeSync = null;
+      }
+    }
+  }
+
+  Future<bool> syncQuietly() async {
+    if (!await isSyncEnabled()) return false;
+    try {
+      await syncWithPeach();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<SyncReport> _runSyncWithPeach(int epoch) async {
     _serverReadOnly = false;
+    final lastSyncMs =
+        int.tryParse(await db.setting('last_sync_at') ?? '') ?? 0;
+    final hadSyncedBefore = lastSyncMs > 0;
     var pulledWants = 0,
         pushedWants = 0,
         pulledLater = 0,
@@ -1689,8 +2150,13 @@ class Repository {
         pushedWatched = 0,
         pulledProgress = 0,
         pushedProgress = 0,
+        pulledClimax = 0,
+        pushedClimax = 0,
         pushedPlays = 0,
         failedWrites = 0;
+    var reconciledLater = false,
+        reconciledWatched = false,
+        reconciledClimax = false;
 
     try {
       // Phase 1: Flush all persisted pending outbox intents first (strictly under startup epoch).
@@ -1698,6 +2164,7 @@ class Repository {
       final flushedLaterKeys = <String>{};
       final flushedWatchedIds = <int>{};
       final flushedProgressIds = <int>{};
+      final flushedClimaxIds = <int>{};
       final outboxRows = await db
           .customSelect(
             'SELECT domain, entity_key FROM sync_outbox ORDER BY updated_at ASC',
@@ -1730,6 +2197,10 @@ class Repository {
               pushedProgress++;
             case 'play':
               pushedPlays++;
+            case 'o':
+              final id = int.tryParse(entityKey);
+              if (id != null) flushedClimaxIds.add(id);
+              pushedClimax++;
           }
         } else if (outcome == _WriteOutcome.failed ||
             outcome == _WriteOutcome.pending) {
@@ -1815,7 +2286,8 @@ class Repository {
 
       // Phase 3: Watch Later merge (per-item verified & live-state checked).
       final laterStartRev = _localRev;
-      final remoteLaterRows = await _fetchAllStateItems('later');
+      final laterFetched = await _fetchAllStateItems('later', epoch: epoch);
+      final remoteLaterRows = laterFetched.matched;
       if (!_canWrite(epoch)) throw const PeachFailure('Peach 同步已关闭');
       await _cacheLibraryRows(remoteLaterRows);
       final remoteLaterIds = <int>{};
@@ -1841,33 +2313,56 @@ class Repository {
             pulledLater++;
           }
         }
-      });
-      for (final key in localLaterKeys) {
-        if (!_canWrite(epoch) || _serverReadOnly) break;
-        final id = int.tryParse(key);
-        if (id == null ||
-            flushedLaterKeys.contains(key) ||
-            remoteLaterIds.contains(id)) {
-          continue;
-        }
-        final outcome = await _serialized('later:$id', () async {
-          if (!_canWrite(epoch)) return _WriteOutcome.cancelled;
-          if (await _readOutbox('later', key) != null) {
-            return _WriteOutcome.pending;
+        if (hadSyncedBefore &&
+            !_serverReadOnly &&
+            laterFetched.explicitAbsentIds.isNotEmpty) {
+          for (final id in laterFetched.explicitAbsentIds) {
+            final key = '$id';
+            if (!localLaterKeys.contains(key) ||
+                flushedLaterKeys.contains(key) ||
+                pendingLater.contains(key) ||
+                _mutatedSince('later', key, laterStartRev)) {
+              continue;
+            }
+            await db.customStatement(
+              'DELETE FROM saved_works WHERE kind=? AND work_key=?',
+              ['later', key],
+            );
+            localLaterKeys.remove(key);
+            reconciledLater = true;
           }
-          if (!await saved('later', key)) return _WriteOutcome.cancelled;
-          return _ensureServerLater(id, true, epoch: epoch);
-        });
-        if (outcome == _WriteOutcome.ok) {
-          pushedLater++;
-        } else if (outcome == _WriteOutcome.failed) {
-          failedWrites++;
+        }
+      });
+      if (!(laterFetched.truncated &&
+          laterFetched.explicitAbsentIds.isNotEmpty)) {
+        for (final key in localLaterKeys) {
+          if (!_canWrite(epoch) || _serverReadOnly) break;
+          final id = int.tryParse(key);
+          if (id == null ||
+              flushedLaterKeys.contains(key) ||
+              remoteLaterIds.contains(id)) {
+            continue;
+          }
+          final outcome = await _serialized('later:$id', () async {
+            if (!_canWrite(epoch)) return _WriteOutcome.cancelled;
+            if (await _readOutbox('later', key) != null) {
+              return _WriteOutcome.pending;
+            }
+            if (!await saved('later', key)) return _WriteOutcome.cancelled;
+            return _ensureServerLater(id, true, epoch: epoch);
+          });
+          if (outcome == _WriteOutcome.ok) {
+            pushedLater++;
+          } else if (outcome == _WriteOutcome.failed) {
+            failedWrites++;
+          }
         }
       }
 
       // Phase 4: Watched / Seen merge (per-item verified & live-state checked).
       final watchedStartRev = _localRev;
-      final remoteSeenRows = await _fetchAllStateItems('seen');
+      final seenFetched = await _fetchAllStateItems('seen', epoch: epoch);
+      final remoteSeenRows = seenFetched.matched;
       if (!_canWrite(epoch)) throw const PeachFailure('Peach 同步已关闭');
       await _cacheLibraryRows(remoteSeenRows);
       final remoteSeenIds = <int>{};
@@ -1876,12 +2371,14 @@ class Repository {
         final pendingWatched = await _pendingOutboxKeys('watched');
         final existingRows = await db
             .customSelect(
-              'SELECT asset_id FROM playback_progress WHERE finished=1',
+              'SELECT asset_id, updated_at FROM playback_progress WHERE finished=1',
             )
             .get();
-        localWatchedIds = {
-          for (final r in existingRows) r.read<int>('asset_id'),
+        final localWatchedUpdatedAt = <int, int>{
+          for (final r in existingRows)
+            r.read<int>('asset_id'): r.read<int>('updated_at'),
         };
+        localWatchedIds = localWatchedUpdatedAt.keys.toSet();
         for (final row in remoteSeenRows) {
           final id = row['id'];
           if (id is! int) continue;
@@ -1905,24 +2402,209 @@ class Repository {
             pulledWatched++;
           }
         }
-      });
-      for (final id in localWatchedIds) {
-        if (!_canWrite(epoch) || _serverReadOnly) break;
-        if (flushedWatchedIds.contains(id) || remoteSeenIds.contains(id)) {
-          continue;
-        }
-        final outcome = await _serialized('watched:$id', () async {
-          if (!_canWrite(epoch)) return _WriteOutcome.cancelled;
-          if (await _readOutbox('watched', '$id') != null) {
-            return _WriteOutcome.pending;
+        if (hadSyncedBefore &&
+            !_serverReadOnly &&
+            seenFetched.explicitAbsentIds.isNotEmpty) {
+          for (final id in seenFetched.explicitAbsentIds) {
+            final key = '$id';
+            final updatedAt = localWatchedUpdatedAt[id];
+            if (updatedAt == null ||
+                updatedAt > lastSyncMs ||
+                flushedWatchedIds.contains(id) ||
+                pendingWatched.contains(key) ||
+                _mutatedSince('watched', key, watchedStartRev)) {
+              continue;
+            }
+            // Clear false watched flag while preserving BOTH position_ms and updated_at.
+            await db.customStatement(
+              'UPDATE playback_progress SET finished=0 WHERE asset_id=?',
+              [id],
+            );
+            localWatchedIds.remove(id);
+            reconciledWatched = true;
           }
-          if (!await isWatched(id)) return _WriteOutcome.cancelled;
-          return _ensureServerWatched(id, true, epoch: epoch);
-        });
-        if (outcome == _WriteOutcome.ok) {
-          pushedWatched++;
-        } else if (outcome == _WriteOutcome.failed) {
-          failedWrites++;
+        }
+      });
+      if (!(seenFetched.truncated &&
+          seenFetched.explicitAbsentIds.isNotEmpty)) {
+        for (final id in localWatchedIds) {
+          if (!_canWrite(epoch) || _serverReadOnly) break;
+          if (flushedWatchedIds.contains(id) || remoteSeenIds.contains(id)) {
+            continue;
+          }
+          final outcome = await _serialized('watched:$id', () async {
+            if (!_canWrite(epoch)) return _WriteOutcome.cancelled;
+            if (await _readOutbox('watched', '$id') != null) {
+              return _WriteOutcome.pending;
+            }
+            if (!await isWatched(id)) return _WriteOutcome.cancelled;
+            return _ensureServerWatched(id, true, epoch: epoch);
+          });
+          if (outcome == _WriteOutcome.ok) {
+            pushedWatched++;
+          } else if (outcome == _WriteOutcome.failed) {
+            failedWrites++;
+          }
+        }
+      }
+
+      // Phase 4b: Climax (o_count) merge.
+      final climaxStartRev = _localRev;
+      final climaxFetched = await _fetchAllStateItems('flagged', epoch: epoch);
+      if (!_canWrite(epoch)) throw const PeachFailure('Peach 同步已关闭');
+      final remoteClimax = <int, int>{};
+      for (final row in climaxFetched.matched) {
+        final id = row['id'];
+        final count = integer(row['o_count']) ?? 0;
+        if (id is int && count > 0) {
+          remoteClimax[id] = count;
+        }
+      }
+      var localClimaxMap = <int, ({int count, int updatedAt})>{};
+      await db.transaction(() async {
+        final pendingClimax = await _pendingOutboxKeys('o');
+        final existingRows = await db
+            .customSelect(
+              'SELECT asset_id, count, updated_at FROM asset_climax',
+            )
+            .get();
+        localClimaxMap = {
+          for (final r in existingRows)
+            r.read<int>('asset_id'): (
+              count: r.read<int>('count'),
+              updatedAt: r.read<int>('updated_at'),
+            ),
+        };
+        for (final entry in remoteClimax.entries) {
+          final id = entry.key;
+          final remoteO = entry.value;
+          final key = '$id';
+          if (pendingClimax.contains(key) ||
+              _mutatedSince('o', key, climaxStartRev)) {
+            continue;
+          }
+          final local = localClimaxMap[id];
+          if (local == null ||
+              local.count < remoteO ||
+              (hadSyncedBefore &&
+                  local.updatedAt <= lastSyncMs &&
+                  local.count != remoteO)) {
+            await db.customStatement(
+              'INSERT OR REPLACE INTO asset_climax (asset_id, count, updated_at) VALUES (?,?,?)',
+              [id, remoteO, db.now],
+            );
+            localClimaxMap[id] = (count: remoteO, updatedAt: db.now);
+            pulledClimax++;
+          }
+        }
+        if (hadSyncedBefore &&
+            !_serverReadOnly &&
+            climaxFetched.explicitAbsentIds.isNotEmpty) {
+          for (final id in climaxFetched.explicitAbsentIds) {
+            final key = '$id';
+            final local = localClimaxMap[id];
+            if (local == null ||
+                local.count == 0 ||
+                local.updatedAt > lastSyncMs ||
+                flushedClimaxIds.contains(id) ||
+                pendingClimax.contains(key) ||
+                _mutatedSince('o', key, climaxStartRev)) {
+              continue;
+            }
+            await db.customStatement(
+              'UPDATE asset_climax SET count=0 WHERE asset_id=?',
+              [id],
+            );
+            localClimaxMap[id] = (count: 0, updatedAt: local.updatedAt);
+            reconciledClimax = true;
+          }
+        }
+      });
+      // Reconcile previously-synced positive local counts omitted from strict `flagged` list.
+      if (hadSyncedBefore && !_serverReadOnly && !climaxFetched.truncated) {
+        var verifiedZeroChecks = 0;
+        for (final entry in localClimaxMap.entries) {
+          if (!_canWrite(epoch) || verifiedZeroChecks >= 20) break;
+          final id = entry.key;
+          final local = entry.value;
+          final key = '$id';
+          if (local.count <= 0 ||
+              local.updatedAt > lastSyncMs ||
+              remoteClimax.containsKey(id) ||
+              climaxFetched.explicitAbsentIds.contains(id) ||
+              flushedClimaxIds.contains(id) ||
+              _mutatedSince('o', key, climaxStartRev) ||
+              await _readOutbox('o', key) != null) {
+            continue;
+          }
+          verifiedZeroChecks++;
+          try {
+            final item = await api.json('/api/item', {'id': '$id'});
+            if (!_canWrite(epoch)) break;
+            final serverO = _nonNegativeInt(item['o_count']);
+            if (serverO == null) continue;
+            final clamped = serverO.clamp(0, 1 << 30);
+            await db.transaction(() async {
+              if (_mutatedSince('o', key, climaxStartRev) ||
+                  await _readOutbox('o', key) != null) {
+                return;
+              }
+              if (clamped != local.count) {
+                await db.customStatement(
+                  'UPDATE asset_climax SET count=? WHERE asset_id=?',
+                  [clamped, id],
+                );
+                reconciledClimax = true;
+              }
+            });
+          } catch (_) {
+            // Non-fatal verification check; retry on next sync.
+          }
+        }
+      }
+
+      if (!hadSyncedBefore &&
+          !(climaxFetched.truncated &&
+              climaxFetched.explicitAbsentIds.isNotEmpty)) {
+        for (final entry in localClimaxMap.entries) {
+          if (!_canWrite(epoch) || _serverReadOnly) break;
+          final id = entry.key;
+          final key = '$id';
+          final localCount = entry.value.count;
+          if (localCount <= 0 || flushedClimaxIds.contains(id)) continue;
+          final remoteO = remoteClimax[id] ?? 0;
+          if (localCount <= remoteO) continue;
+          final outcome = await _serialized('o:$id', () async {
+            if (!_canWrite(epoch)) return _WriteOutcome.cancelled;
+            if (await _readOutbox('o', key) != null) {
+              return _WriteOutcome.pending;
+            }
+            final liveCount = await climaxCount(id);
+            final item = await api.json('/api/item', {'id': '$id'});
+            if (!_canWrite(epoch)) return _WriteOutcome.cancelled;
+            final serverO = _nonNegativeInt(item['o_count']);
+            if (serverO == null) return _WriteOutcome.failed;
+            final diff = liveCount - serverO.clamp(0, 1 << 30);
+            if (diff <= 0) return _WriteOutcome.ok;
+            await db.transaction(() async {
+              if (await _readOutbox('o', key) != null) return;
+              await _upsertOutbox('o', key, {'delta': diff}, db.now);
+              _markMutated('o', key);
+            });
+            return _WriteOutcome.pending;
+          });
+          if (outcome == _WriteOutcome.pending) {
+            final flushed = await _flushEntity('o', key, requiredEpoch: epoch);
+            if (flushed == _WriteOutcome.ok) {
+              pushedClimax++;
+            } else if (flushed == _WriteOutcome.failed) {
+              failedWrites++;
+            }
+          } else if (outcome == _WriteOutcome.ok) {
+            pushedClimax++;
+          } else if (outcome == _WriteOutcome.failed) {
+            failedWrites++;
+          }
         }
       }
 
@@ -2073,6 +2755,8 @@ class Repository {
         pushedWants: pushedWants,
         pulledProgress: pulledProgress,
         pushedProgress: pushedProgress,
+        pulledClimax: pulledClimax,
+        pushedClimax: pushedClimax,
         pushedPlays: pushedPlays,
         failedWrites: failedWrites,
         readOnly: _serverReadOnly,
@@ -2083,10 +2767,12 @@ class Repository {
               pulledLater +
               pulledWatched +
               pulledProgress +
+              pulledClimax +
               pushedWants +
               pushedLater +
               pushedWatched +
               pushedProgress +
+              pushedClimax +
               pushedPlays +
               failedWrites >
           0;
@@ -2100,14 +2786,23 @@ class Repository {
         pushedWants: pushedWants,
         pulledProgress: pulledProgress,
         pushedProgress: pushedProgress,
+        pulledClimax: pulledClimax,
+        pushedClimax: pushedClimax,
         pushedPlays: pushedPlays,
         failedWrites: failedWrites + 1,
         readOnly: _serverReadOnly,
       );
     } finally {
       progressVersion++;
-      if (pulledWatched > 0) onWatchedChanged?.call();
-      if (pulledWants > 0 || pulledLater > 0) onSavedChanged?.call();
+      if (pulledWatched > 0 || pulledProgress > 0 || reconciledWatched) {
+        onWatchedChanged?.call();
+      }
+      if (pulledWants > 0 || pulledLater > 0 || reconciledLater) {
+        onSavedChanged?.call();
+      }
+      if (pulledClimax > 0 || reconciledClimax) {
+        onClimaxChanged?.call();
+      }
     }
   }
 }

@@ -7,6 +7,7 @@ import '../data/models.dart';
 import '../data/repository.dart';
 import '../theme/peach_theme.dart';
 import 'common.dart';
+import 'gallery_stats.dart';
 
 class PeoplePage extends ConsumerStatefulWidget {
   const PeoplePage(this.kind, {super.key});
@@ -422,50 +423,46 @@ class _PersonPageState extends ConsumerState<PersonPage> {
                   ),
                 ),
                 if (entityTags.isNotEmpty) ...[
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 14),
                   SingleChildScrollView(
                     scrollDirection: Axis.horizontal,
                     clipBehavior: Clip.none,
                     child: Row(
                       children: [
                         for (final (tagName, count) in entityTags) ...[
-                          ActionChip(
-                            label: Text(
-                              count == null ? tagName : '$tagName · $count',
-                            ),
-                            onPressed: () => context.push(
+                          PeachTagChip(
+                            label: count == null
+                                ? tagName
+                                : '$tagName · $count',
+                            onTap: () => context.push(
                               route('/catalog', {'tag': tagName}),
                             ),
                           ),
-                          const SizedBox(width: 8),
+                          const SizedBox(width: 6),
                         ],
                       ],
                     ),
                   ),
                 ],
                 if (related.isNotEmpty) ...[
-                  const SizedBox(height: 20),
+                  const SizedBox(height: 18),
                   const PeachSectionHeader(title: '相关艺人'),
-                  const SizedBox(height: 10),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
+                  const SizedBox(height: 8),
+                  PeachTagWrap(
+                    key: ValueKey('person-related-${person.id}'),
+                    items: [
                       for (final row
                           in related.where((row) => row['id'] is int).take(24))
-                        ActionChip(
-                          avatar: Icon(
-                            Icons.person_outline_rounded,
-                            size: 16,
-                            color: t.accent,
-                          ),
-                          label: Text(string(row['k'])),
-                          onPressed: () =>
+                        PeachTagItem(
+                          string(row['k']),
+                          icon: Icons.person_outline_rounded,
+                          onTap: () =>
                               context.push('/person/performer/${row['id']}'),
                         ),
                     ],
                   ),
                 ],
+                EntityPhotosSection(person.kind, person.id, name: person.name),
                 const SizedBox(height: 20),
                 PeachSectionHeader(
                   title: '馆藏作品',

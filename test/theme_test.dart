@@ -104,4 +104,73 @@ void main() {
     expect(formatByteSize(1536), '1.5 KB');
     expect(formatByteSize(2 * 1024 * 1024 + 512 * 1024), '2.5 MB');
   });
+
+  testWidgets(
+    'PeachTagWrap collapses >12 tags compactly and renders cleanly at 360dp 2.0x',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(360, 720));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      String? tapped;
+      final items = [
+        for (var i = 1; i <= 16; i++)
+          PeachTagItem('标签$i', onTap: () => tapped = '标签$i'),
+      ];
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: PeachTheme.dark,
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(
+              context,
+            ).copyWith(textScaler: const TextScaler.linear(2.0)),
+            child: child!,
+          ),
+          home: Scaffold(
+            body: SingleChildScrollView(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  PeachTagWrap(items: items),
+                  const SizedBox(height: 12),
+                  const SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        PeachTagChip(label: '无界横滑标签一'),
+                        SizedBox(width: 6),
+                        PeachTagChip(
+                          label: '带图标标签二',
+                          icon: Icons.person_outline_rounded,
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('标签12'), findsOneWidget);
+      expect(find.text('标签13'), findsNothing);
+      expect(find.text('展开全部（16）'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      await tester.tap(find.text('展开全部（16）'));
+      await tester.pumpAndSettle();
+      expect(find.text('标签16'), findsOneWidget);
+      expect(find.text('收起'), findsOneWidget);
+
+      await tester.tap(find.text('标签16'));
+      await tester.pumpAndSettle();
+      expect(tapped, '标签16');
+
+      await tester.tap(find.text('收起'));
+      await tester.pumpAndSettle();
+      expect(find.text('标签13'), findsNothing);
+      expect(find.text('展开全部（16）'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
 }

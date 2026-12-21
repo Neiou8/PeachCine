@@ -11,6 +11,8 @@ import 'data/models.dart';
 import 'data/repository.dart';
 import 'features/browse.dart';
 import 'features/common.dart';
+import 'features/gallery_stats.dart';
+import 'features/playlists.dart';
 import 'features/setup.dart';
 import 'features/updates.dart';
 import 'platform/player.dart';
@@ -103,6 +105,26 @@ final _router = Provider<GoRouter>((ref) {
       GoRoute(path: '/server', builder: (_, _) => const SetupPage()),
       GoRoute(path: '/settings', builder: (_, _) => const SettingsPage()),
       GoRoute(path: '/catalog', builder: _catalog),
+      GoRoute(path: '/playlists', builder: (_, _) => const PlaylistsPage()),
+      GoRoute(
+        path: '/playlist/:id',
+        builder: (_, state) =>
+            PlaylistDetailPage(int.parse(state.pathParameters['id']!)),
+      ),
+      GoRoute(path: '/stats', builder: (_, _) => const StatsPage()),
+      GoRoute(
+        path: '/photo-set',
+        builder: (_, state) {
+          final q = state.uri.queryParameters;
+          return PhotoSetPage(
+            setId: int.tryParse(q['id'] ?? ''),
+            code: q['code'],
+            sampleCount: int.tryParse(q['n'] ?? '') ?? 0,
+            title: q['title'] ?? '',
+            subtitle: q['subtitle'] ?? '',
+          );
+        },
+      ),
       GoRoute(path: '/history', builder: (_, _) => const _HistoryPage()),
       GoRoute(
         path: '/item/:id',
@@ -233,7 +255,7 @@ class _PeachCineState extends ConsumerState<PeachCine>
     });
     try {
       final success = await LocalAuthentication().authenticate(
-        localizedReason: '验证身份以打开桃匣',
+        localizedReason: '验证身份以打开 PeachCine',
         persistAcrossBackgrounding: true,
       );
       if (mounted) {
@@ -271,7 +293,7 @@ class _PeachCineState extends ConsumerState<PeachCine>
         connection.value != null) {
       sessionOpened = true;
       return MaterialApp.router(
-        title: '桃匣',
+        title: 'PeachCine',
         theme: PeachTheme.light,
         darkTheme: PeachTheme.dark,
         themeMode: themeMode,
@@ -299,7 +321,7 @@ class _PeachCineState extends ConsumerState<PeachCine>
     }
 
     return MaterialApp(
-      title: '桃匣',
+      title: 'PeachCine',
       theme: PeachTheme.light,
       darkTheme: PeachTheme.dark,
       themeMode: themeMode,
@@ -341,7 +363,7 @@ class _BootSplashView extends StatelessWidget {
         children: [
           const PeachBrandMark(size: 84),
           const SizedBox(height: 20),
-          Text('桃匣', style: Theme.of(context).textTheme.headlineSmall),
+          Text('PeachCine', style: Theme.of(context).textTheme.headlineSmall),
           const SizedBox(height: 18),
           const SizedBox(
             width: 22,
@@ -405,7 +427,7 @@ class _AppLockScreen extends StatelessWidget {
                     ),
                     const SizedBox(height: 20),
                     Text(
-                      '桃匣已锁定',
+                      'PeachCine 已锁定',
                       style: Theme.of(context).textTheme.headlineSmall,
                     ),
                     const SizedBox(height: 6),

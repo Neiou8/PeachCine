@@ -9,7 +9,7 @@ import '../data/repository.dart';
 import '../theme/peach_theme.dart';
 
 export '../data/repository.dart'
-    show savedVersionProvider, watchedVersionProvider;
+    show climaxVersionProvider, savedVersionProvider, watchedVersionProvider;
 
 final appLockEnabledProvider = StateProvider<bool>((_) => false);
 final activeTabProvider = StateProvider<int>((_) => 0);
@@ -351,6 +351,163 @@ class PeachMetaChip extends StatelessWidget {
         onTap: onTap,
         child: body,
       ),
+    );
+  }
+}
+
+class PeachTagItem {
+  const PeachTagItem(this.label, {this.icon, this.onTap});
+
+  final String label;
+  final IconData? icon;
+  final VoidCallback? onTap;
+}
+
+class PeachTagChip extends StatelessWidget {
+  const PeachTagChip({
+    required this.label,
+    this.icon,
+    this.trailingIcon,
+    this.highlighted = false,
+    this.expanded,
+    this.onTap,
+    super.key,
+  });
+
+  final String label;
+  final IconData? icon;
+  final IconData? trailingIcon;
+  final bool highlighted;
+  final bool? expanded;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = context.peach;
+    final bg = highlighted ? t.accentSoft : t.surfaceElevated;
+    final border = highlighted ? t.accent.withValues(alpha: 0.45) : t.border;
+    final fg = highlighted ? t.accentText : t.inkPrimary;
+    final child = LayoutBuilder(
+      builder: (_, constraints) {
+        final bounded = constraints.hasBoundedWidth;
+        final text = Text(
+          label,
+          maxLines: bounded ? 2 : 1,
+          overflow: TextOverflow.ellipsis,
+          style: Theme.of(context).textTheme.labelMedium?.copyWith(
+            color: fg,
+            fontWeight: highlighted ? FontWeight.w600 : FontWeight.w500,
+            fontFeatures: const [FontFeature.tabularFigures()],
+          ),
+        );
+        return ConstrainedBox(
+          constraints: BoxConstraints(
+            minWidth: 40,
+            minHeight: 34,
+            maxWidth: bounded ? constraints.maxWidth : 220,
+          ),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: bg,
+              borderRadius: BorderRadius.circular(PeachTheme.radiusPill),
+              border: Border.all(color: border),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  if (icon != null) ...[
+                    Icon(
+                      icon,
+                      size: 14,
+                      color: highlighted ? t.accentText : t.accent,
+                    ),
+                    const SizedBox(width: 4),
+                  ],
+                  Flexible(child: text),
+                  if (trailingIcon != null) ...[
+                    const SizedBox(width: 2),
+                    Icon(trailingIcon, size: 15, color: fg),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+    if (onTap == null) return child;
+    return Semantics(
+      button: true,
+      expanded: expanded,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(PeachTheme.radiusPill),
+          onTap: onTap,
+          child: child,
+        ),
+      ),
+    );
+  }
+}
+
+class PeachTagWrap extends StatefulWidget {
+  const PeachTagWrap({
+    required this.items,
+    this.collapseAfter = 12,
+    this.spacing = 6,
+    this.runSpacing = 6,
+    super.key,
+  });
+
+  final List<PeachTagItem> items;
+  final int collapseAfter;
+  final double spacing;
+  final double runSpacing;
+
+  @override
+  State<PeachTagWrap> createState() => _PeachTagWrapState();
+}
+
+class _PeachTagWrapState extends State<PeachTagWrap> {
+  bool _expanded = false;
+
+  @override
+  void didUpdateWidget(covariant PeachTagWrap oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.items.length <= widget.collapseAfter && _expanded) {
+      _expanded = false;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final collapsible =
+        widget.collapseAfter > 0 && widget.items.length > widget.collapseAfter;
+    final visible = collapsible && !_expanded
+        ? widget.items.take(widget.collapseAfter)
+        : widget.items;
+    return Wrap(
+      spacing: widget.spacing,
+      runSpacing: widget.runSpacing,
+      children: [
+        for (final item in visible)
+          PeachTagChip(label: item.label, icon: item.icon, onTap: item.onTap),
+        if (collapsible)
+          PeachTagChip(
+            key: const ValueKey('peach-tag-wrap-toggle'),
+            label: _expanded ? '收起' : '展开全部（${widget.items.length}）',
+            trailingIcon: _expanded
+                ? Icons.expand_less_rounded
+                : Icons.expand_more_rounded,
+            highlighted: true,
+            expanded: _expanded,
+            onTap: () => setState(() => _expanded = !_expanded),
+          ),
+      ],
     );
   }
 }

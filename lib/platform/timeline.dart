@@ -1,3 +1,5 @@
+// 移植自 peach-mitao/peach（AGPL-3.0-or-later）：
+// frontend/src/player/timeline.ts 的 timelineFrame 与 seek-preview.ts 的 sheetTile。
 import 'dart:math';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';

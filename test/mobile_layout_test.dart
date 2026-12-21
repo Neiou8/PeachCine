@@ -129,8 +129,8 @@ void main() {
               onSpeedCanceled: () {},
               onSpeedSelected: (_) {},
               onSubtitle: () {},
+              onAudio: () {},
               onFullscreen: () {},
-              onPip: () {},
             ),
           ),
         ),
@@ -138,9 +138,20 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
-    final playY = tester.getCenter(find.byTooltip('暂停')).dy;
-    final pipY = tester.getCenter(find.byTooltip('画中画')).dy;
-    expect((playY - pipY).abs(), lessThan(1.0));
+    final replayX = tester.getCenter(find.byTooltip('后退 10 秒')).dx;
+    final forwardX = tester.getCenter(find.byTooltip('前进 10 秒')).dx;
+    final speedX = tester.getCenter(find.byTooltip('播放倍速')).dx;
+    final playCenter = tester.getCenter(find.byTooltip('暂停'));
+    final subX = tester.getCenter(find.byTooltip('字幕')).dx;
+    final audioX = tester.getCenter(find.byTooltip('音轨')).dx;
+    final fullCenter = tester.getCenter(find.byTooltip('全屏'));
+    expect((playCenter.dy - fullCenter.dy).abs(), lessThan(1.0));
+    expect(replayX, lessThan(forwardX));
+    expect(forwardX, lessThan(speedX));
+    expect(speedX, lessThan(playCenter.dx));
+    expect(playCenter.dx, lessThan(subX));
+    expect(subX, lessThan(audioX));
+    expect(audioX, lessThan(fullCenter.dx));
     await tester.binding.setSurfaceSize(null);
   });
 

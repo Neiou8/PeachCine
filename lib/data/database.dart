@@ -16,7 +16,7 @@ class PeachDatabase extends GeneratedDatabase {
       );
 
   @override
-  int get schemaVersion => 5;
+  int get schemaVersion => 6;
   @override
   Iterable<TableInfo<Table, Object?>> get allTables => const [];
   @override
@@ -47,6 +47,9 @@ class PeachDatabase extends GeneratedDatabase {
   static const fifthSchema = [
     'CREATE TABLE IF NOT EXISTS sync_outbox (domain TEXT NOT NULL, entity_key TEXT NOT NULL, payload TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(domain, entity_key))',
   ];
+  static const sixthSchema = [
+    'CREATE TABLE IF NOT EXISTS asset_climax (asset_id INTEGER PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)',
+  ];
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -60,6 +63,7 @@ class PeachDatabase extends GeneratedDatabase {
         images,
         ...fourthSchema,
         ...fifthSchema,
+        ...sixthSchema,
       ]) {
         await customStatement(sql);
       }
@@ -78,6 +82,11 @@ class PeachDatabase extends GeneratedDatabase {
       }
       if (from < 5 && to >= 5) {
         for (final sql in fifthSchema) {
+          await customStatement(sql);
+        }
+      }
+      if (from < 6 && to >= 6) {
+        for (final sql in sixthSchema) {
           await customStatement(sql);
         }
       }

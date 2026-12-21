@@ -50,7 +50,10 @@ class _PlayerState extends ConsumerState<PlayerPage>
   int position = 0, duration = 0, lastSaved = 0;
   bool ready = false,
       playing = false,
+      playWhenReady = false,
       buffering = false,
+      seeking = false,
+      seekLoading = false,
       ended = false,
       fullscreen = false,
       landscape = false,
@@ -59,6 +62,10 @@ class _PlayerState extends ConsumerState<PlayerPage>
       showCodec = false,
       dialing = false,
       exiting = false;
+  bool _openingRelated = false;
+  bool _resumeWhenReady = false;
+  Future<void>? _pendingSetMedia;
+  bool _pendingSetMediaAutoPlay = false;
   String decoder = '', codec = '';
   StreamPlan? plan;
   double? slider;
@@ -67,8 +74,17 @@ class _PlayerState extends ConsumerState<PlayerPage>
   bool speedBoosting = false;
   double subtitleScale = 1.0;
   double subtitleBottom = 0.08;
+  int subtitleOffsetMs = 0;
+  Timer? subtitleOffsetTimer;
+  final _subtitleOps = SubtitleOffsetCoordinator();
+  VoidCallback? _refreshSubtitleSheet;
   String resizeMode = 'fit';
+  int seekStepSeconds = defaultSeekStepSeconds;
   List<SiblingAsset> siblings = const [];
+  SiblingAsset? upNextSibling;
+  int upNextCountdown = 0;
+  bool upNextDismissed = false;
+  Timer? upNextTimer;
   bool screenLocked = false;
   bool lockButtonVisible = false;
   Timer? hideLockButton;
@@ -77,7 +93,13 @@ class _PlayerState extends ConsumerState<PlayerPage>
   String? actionFeedbackLabel;
   Timer? actionFeedbackTimer;
   bool watchedMarked = false;
+  int climaxCount = 0;
+  bool climaxBusy = false;
+  int _companionGen = 0;
+  List<Asset> relatedItems = const [];
   final _watchClock = Stopwatch();
+  static String? _cachedDecodeCapabilities;
+  int? get _targetAssetId => widget.follow ? widget.assetId : widget.id;
   DateTime? _lastRemoteSyncAt;
   bool left = false;
   bool verticalActive = false;
@@ -93,10 +115,38 @@ class _PlayerState extends ConsumerState<PlayerPage>
   Timer? hideControls;
   String? selectedSubtitle;
   final loadedSubtitles = <String, Map<String, String>>{};
+  final appliedSubtitleOffsets = <String, int>{};
   int subtitleGeneration = 0;
   bool subtitleMenuOpen = false;
+  bool audioMenuOpen = false;
+  bool siblingMenuOpen = false;
+  bool timingMenuOpen = false;
+  bool speedMenuOpen = false;
+  bool _appForeground = true;
+  bool get _anyModalMenuOpen =>
+      subtitleMenuOpen ||
+      audioMenuOpen ||
+      siblingMenuOpen ||
+      timingMenuOpen ||
+      speedMenuOpen;
+  bool get _canAutoAdvance =>
+      mounted &&
+      !exiting &&
+      _appForeground &&
+      !widget.follow &&
+      ended &&
+      slider == null &&
+      seekGesture == null &&
+      pendingSeek == null &&
+      !subtitleMenuOpen &&
+      !_anyModalMenuOpen &&
+      !screenLocked &&
+      !pip &&
+      failure == null &&
+      (ModalRoute.of(context)?.isCurrent ?? true);
   bool get canSeek =>
       ready && duration > 0 && failure == null && !pip && !screenLocked;
+  bool get displayPlaying => !ended && (playing || playWhenReady);
   bool get immersive => fullscreen || (!pip && landscape);
   int get displayedPosition =>
       slider?.round() ?? seekPreview ?? pendingSeek ?? position;
@@ -104,6 +154,9 @@ class _PlayerState extends ConsumerState<PlayerPage>
   @override
   void initState() {
     super.initState();
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    _appForeground =
+        lifecycle == null || lifecycle == AppLifecycleState.resumed;
     WidgetsBinding.instance.addObserver(this);
     fullscreen = widget.initialFullscreen;
     barsHidden = widget.initialFullscreen;
@@ -116,10 +169,78 @@ class _PlayerState extends ConsumerState<PlayerPage>
       },
     );
     _start();
+    unawaited(_loadCompanion());
+  }
+
+  Future<void> _loadCompanion() async {
+    final aid = _targetAssetId;
+    if (aid == null) return;
+    await _refreshCompanionLocal();
+    if (!mounted || exiting) return;
+    try {
+      await repo.detail(aid);
+      await _refreshCompanionLocal();
+    } catch (_) {}
+    if (!mounted || exiting) return;
+    try {
+      final rel = await repo.api.json('/api/related', {
+        'id': '$aid',
+        'limit': '12',
+      });
+      final parsed = <Asset>[];
+      for (final row in objects(rel['items'])) {
+        if (row['id'] is! int || row['id'] == aid) continue;
+        try {
+          parsed.add(Asset.fromJson(row));
+        } catch (_) {}
+      }
+      if (mounted && !exiting) {
+        setState(() => relatedItems = parsed);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _refreshCompanionLocal() async {
+    final aid = _targetAssetId;
+    if (aid == null || !mounted || exiting) return;
+    final gen = ++_companionGen;
+    try {
+      final o = await repo.climaxCount(aid);
+      if (mounted && !exiting && gen == _companionGen) {
+        setState(() => climaxCount = o);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _recordClimax(int delta) async {
+    final aid = _targetAssetId;
+    if (aid == null || climaxBusy) return;
+    if (delta < 0 && climaxCount <= 0) return;
+    setState(() => climaxBusy = true);
+    try {
+      _companionGen++;
+      final next = await repo.recordClimax(aid, delta: delta);
+      if (!mounted) return;
+      setState(() => climaxCount = next);
+      _flashAction(
+        delta > 0 ? Icons.local_fire_department_rounded : Icons.undo_rounded,
+        delta > 0 ? '已记一次高潮（共 $next 次）' : '已撤销一次（当前 $next 次）',
+      );
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(errorText(error))));
+      }
+    } finally {
+      if (mounted) setState(() => climaxBusy = false);
+    }
   }
 
   bool autoDecoder = false;
   bool softwareRetry = false;
+  bool usedDecodeCapabilities = false;
+  bool decodeFallback = false;
   Future<Json>? timeline;
   String? overridePath;
   bool recorded = false;
@@ -135,7 +256,22 @@ class _PlayerState extends ConsumerState<PlayerPage>
   int? planMs, prepareMs, responseMs, firstFrameMs;
   int aheadMs = 0;
   String protocol = '';
-  Future<StreamPlan?> _resolvePlan(bool reuse) async {
+  Future<String> _decodeCapabilities() async {
+    final cached = _cachedDecodeCapabilities;
+    if (cached != null) return cached;
+    try {
+      final detected =
+          await _channel.invokeMethod<String>('getDecodeCapabilities') ?? '';
+      return _cachedDecodeCapabilities = detected;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  Future<StreamPlan?> _resolvePlan(
+    bool reuse, {
+    bool allowDecodeCaps = true,
+  }) async {
     if (widget.follow) return null;
     if (reuse && plan != null) return plan;
     final random = Random.secure();
@@ -143,10 +279,13 @@ class _PlayerState extends ConsumerState<PlayerPage>
       18,
       (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
     ).join();
+    final decodeCaps = allowDecodeCaps ? await _decodeCapabilities() : '';
+    usedDecodeCapabilities = decodeCaps.isNotEmpty;
     final result = StreamPlan(
       await repo.api.json('/api/stream-plan', {
         'id': '${widget.id}',
         'session': session,
+        if (decodeCaps.isNotEmpty) 'decode': decodeCaps,
       }),
     );
     planMs = startupClock.elapsedMilliseconds;
@@ -174,35 +313,53 @@ class _PlayerState extends ConsumerState<PlayerPage>
 
   static String _seconds(int? ms) =>
       ms == null ? '—' : '${(ms / 1000).toStringAsFixed(1)} 秒';
-  void _showTiming() {
+  Future<void> _showTiming() async {
+    if (timingMenuOpen || exiting) return;
     _cancelGestures();
-    showModalBottomSheet<void>(
-      context: context,
-      builder: (sheet) => SafeArea(
-        child: ListView(
-          shrinkWrap: true,
-          padding: const EdgeInsets.all(20),
-          children: [
-            Text(
-              '播放信息 · $protocol',
-              style: Theme.of(sheet).textTheme.titleLarge,
-            ),
-            const SizedBox(height: 12),
-            Text('播放方案  ${_seconds(planMs)}'),
-            Text('开始取流  ${_seconds(prepareMs)}'),
-            Text('收到首个响应头  ${_seconds(responseMs)}'),
-            Text('首帧显示  ${_seconds(firstFrameMs)}'),
-            Text('已缓冲  ${_seconds(aheadMs)}'),
-            const SizedBox(height: 12),
-            const Text('各阶段时间从本次启动播放开始累计。仅在本机显示。'),
-          ],
+    _cancelUpNext(dismissed: true);
+    timingMenuOpen = true;
+    hideControls?.cancel();
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        builder: (sheet) => SafeArea(
+          child: ListView(
+            shrinkWrap: true,
+            padding: const EdgeInsets.all(20),
+            children: [
+              Text(
+                '播放信息 · $protocol',
+                style: Theme.of(sheet).textTheme.titleLarge,
+              ),
+              const SizedBox(height: 12),
+              Text('播放方案  ${_seconds(planMs)}'),
+              Text('开始取流  ${_seconds(prepareMs)}'),
+              Text('收到首个响应头  ${_seconds(responseMs)}'),
+              Text('首帧显示  ${_seconds(firstFrameMs)}'),
+              Text('已缓冲  ${_seconds(aheadMs)}'),
+              const SizedBox(height: 12),
+              const Text('各阶段时间从本次启动播放开始累计。仅在本机显示。'),
+            ],
+          ),
         ),
-      ),
-    );
+      );
+    } finally {
+      timingMenuOpen = false;
+      if (mounted && !exiting && immersive) _scheduleControls();
+    }
   }
 
-  Future<void> _start({int? retryAt, String? alternate}) async {
+  Future<void> _start({
+    int? retryAt,
+    String? alternate,
+    bool dropDecodeCaps = false,
+  }) async {
     if (dialing || exiting) return;
+    _cancelUpNext();
+    upNextDismissed = false;
+    subtitleOffsetTimer?.cancel();
+    subtitleOffsetTimer = null;
+    _subtitleOps.bumpEpoch();
     startupClock
       ..reset()
       ..start();
@@ -212,35 +369,48 @@ class _PlayerState extends ConsumerState<PlayerPage>
     setState(() {
       dialing = true;
       ready = false;
+      playing = false;
+      playWhenReady = false;
+      buffering = false;
+      seeking = false;
+      seekLoading = false;
       failure = null;
       pendingSeek = null;
       seekRequest = 0;
+      subtitleOffsetMs = 0;
       if (alternate != null) overridePath = alternate;
       if (retryAt == null && alternate == null) overridePath = null;
-      if (retryAt == null) softwareRetry = false;
+      if (retryAt == null) {
+        softwareRetry = false;
+        decodeFallback = false;
+      }
+      if (dropDecodeCaps) {
+        plan = null;
+        overridePath = null;
+      }
     });
     try {
       final db = repo.db;
       final restoreGeneration = ++subtitleGeneration;
       late final StreamPlan? resolved;
       late final int initial;
-      String? mode,
-          show,
+      String? show,
           background,
           savedSpeed,
           savedSubScale,
           savedSubBottom,
-          savedResize;
+          savedResize,
+          savedSeekStep;
       // Preserve the original PeachFailure (especially 401) on the error path.
       await Future.wait<void>([
-        _resolvePlan(retryAt != null || alternate != null).then((value) {
+        _resolvePlan(
+          (retryAt != null || alternate != null) && !dropDecodeCaps,
+          allowDecodeCaps: !decodeFallback && !dropDecodeCaps,
+        ).then((value) {
           resolved = value;
         }),
         _resumeAt(retryAt).then((value) {
           initial = value;
-        }),
-        db.setting('decoder').then((value) {
-          mode = value;
         }),
         db.setting('codec').then((value) {
           show = value;
@@ -260,13 +430,17 @@ class _PlayerState extends ConsumerState<PlayerPage>
         db.setting('video_resize').then((value) {
           savedResize = value;
         }),
+        db.setting('seek_step').then((value) {
+          savedSeekStep = value;
+        }),
       ], eagerError: true);
       if (!mounted || exiting) return;
       plan = resolved;
-      final decoderMode = mode ?? 'auto';
-      autoDecoder = decoderMode == 'auto';
+      const decoderMode = 'hardware';
+      autoDecoder = true;
       showCodec = show == 'true';
       final allowBackground = background == 'true';
+      seekStepSeconds = parseSeekStepSeconds(savedSeekStep);
       if (!speedLoaded) {
         speedLoaded = true;
         final parsedSpeed = double.tryParse(savedSpeed ?? '');
@@ -289,6 +463,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
       startupPosition = initial;
       Map<String, String>? initialSubtitle;
       loadedSubtitles.clear();
+      appliedSubtitleOffsets.clear();
       if (!widget.follow) {
         selectedSubtitle = await db.setting(_subtitlePref);
         initialSubtitle = selectedSubtitle == null || selectedSubtitle == 'off'
@@ -296,6 +471,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
             : await repo.cachedSubtitle(widget.id, selectedSubtitle!);
         if (initialSubtitle != null) {
           loadedSubtitles[initialSubtitle['id']!] = initialSubtitle;
+          appliedSubtitleOffsets[initialSubtitle['id']!] = 0;
         }
       }
       if (!mounted || exiting || !identical(_owner, this)) return;
@@ -310,7 +486,8 @@ class _PlayerState extends ConsumerState<PlayerPage>
       await _applyResizeMode();
       if (!mounted || exiting || !identical(_owner, this)) return;
       prepareMs = startupClock.elapsedMilliseconds;
-      await _setMedia(
+      final autoPlay = !_openingRelated;
+      final setMediaFuture = _setMedia(
         widget.follow
             ? route('/follow-stream', {
                 'id': '${widget.id}',
@@ -319,14 +496,41 @@ class _PlayerState extends ConsumerState<PlayerPage>
             : overridePath ?? plan!.path,
         initial,
         initialSubtitle: initialSubtitle,
+        autoPlay: autoPlay,
       );
+      _pendingSetMedia = setMediaFuture;
+      _pendingSetMediaAutoPlay = autoPlay;
+      try {
+        await setMediaFuture;
+      } finally {
+        if (identical(_pendingSetMedia, setMediaFuture)) {
+          _pendingSetMedia = null;
+          _pendingSetMediaAutoPlay = false;
+        }
+      }
       if (!mounted || exiting || !identical(_owner, this)) return;
+      final willPlayOnReady = autoPlay && !_openingRelated;
       setState(() {
         dialing = false;
         ready = true;
+        playWhenReady = willPlayOnReady;
         position = initial;
         lastSaved = initial;
       });
+      if (_openingRelated && autoPlay) {
+        unawaited(command('pause'));
+      } else if (!autoPlay && _resumeWhenReady) {
+        _resumeWhenReady = false;
+        if (_appForeground &&
+            !pip &&
+            !screenLocked &&
+            !ended &&
+            failure == null &&
+            (ModalRoute.of(context)?.isCurrent ?? true)) {
+          setState(() => playWhenReady = true);
+          unawaited(command('play'));
+        }
+      }
       if (speed != 1.0) unawaited(command('setSpeed', speed));
 
       if (!widget.follow && !recorded) {
@@ -353,6 +557,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
                       identical(_owner, this) &&
                       list.length > 1) {
                     setState(() => siblings = list);
+                    _maybeStartUpNextCountdown();
                   }
                 })
                 .catchError((Object _) {}),
@@ -392,6 +597,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
     String path,
     int initial, {
     Map<String, String>? initialSubtitle,
+    bool autoPlay = true,
   }) {
     final hls =
         path.contains('.m3u8') || path == plan?.path && plan?.protocol == 'hls';
@@ -405,6 +611,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
       'title': widget.title,
       'hls': hls,
       'startPositionMs': initial,
+      'autoPlay': autoPlay,
       'subtitlesOff': selectedSubtitle == 'off',
       'subtitle': ?initialSubtitle,
     });
@@ -413,7 +620,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
   void _onEvent(dynamic message) {
     if (!mounted || exiting || !ready || message is! Map) return;
     final wasEnded = ended;
-    final wasPlaying = playing;
+    final wasDisplayPlaying = displayPlaying;
     final start = prepareMs ?? 0;
     final response = integer(message['responseMs']);
     final frame = integer(message['firstFrameMs']);
@@ -425,17 +632,21 @@ class _PlayerState extends ConsumerState<PlayerPage>
     aheadMs = integer(message['aheadMs']) ?? 0;
     final status = integer(message['status']);
     final error = string(message['error']);
-    if (autoDecoder && !softwareRetry && !dialing && error.contains('DECOD')) {
-      softwareRetry = true;
+    if (autoDecoder && !dialing && error.contains('DECOD')) {
       final reported = integer(message['position']) ?? 0;
-      unawaited(
-        _start(
-          retryAt: reported > 0
-              ? reported
-              : (position > 0 ? position : startupPosition),
-        ),
-      );
-      return;
+      final resume = reported > 0
+          ? reported
+          : (position > 0 ? position : startupPosition);
+      if (usedDecodeCapabilities && !decodeFallback) {
+        decodeFallback = true;
+        unawaited(_start(retryAt: resume, dropDecodeCaps: true));
+        return;
+      }
+      if (!softwareRetry) {
+        softwareRetry = true;
+        unawaited(_start(retryAt: resume));
+        return;
+      }
     }
     setState(() {
       if (error.isEmpty || (integer(message['position']) ?? 0) > 0) {
@@ -447,7 +658,14 @@ class _PlayerState extends ConsumerState<PlayerPage>
       }
       duration = integer(message['duration']) ?? duration;
       playing = flag(message['playing']);
+      playWhenReady = message.containsKey('playWhenReady')
+          ? flag(message['playWhenReady'])
+          : playing;
       buffering = flag(message['buffering']);
+      seeking = flag(message['seeking']);
+      seekLoading = message.containsKey('seekLoading')
+          ? flag(message['seekLoading'])
+          : seeking;
       ended = flag(message['ended']);
       pip = flag(message['pip']);
       if (pip) {
@@ -460,6 +678,10 @@ class _PlayerState extends ConsumerState<PlayerPage>
         screenLocked = false;
         lockButtonVisible = false;
         hideLockButton?.cancel();
+        upNextTimer?.cancel();
+        upNextTimer = null;
+        upNextSibling = null;
+        upNextCountdown = 0;
         if (speedBoosting) {
           speedBoosting = false;
           unawaited(command('stopSpeedBoost'));
@@ -468,6 +690,10 @@ class _PlayerState extends ConsumerState<PlayerPage>
       decoder = string(message['decoder']);
       codec = string(message['codec']);
       if (error.isNotEmpty && failure == null) {
+        upNextTimer?.cancel();
+        upNextTimer = null;
+        upNextSibling = null;
+        upNextCountdown = 0;
         failure = switch (status) {
           401 => const PeachFailure('Token 无效，请在设置中重新填写', status: 401),
           404 => const PeachFailure('媒体文件不存在', status: 404),
@@ -480,16 +706,27 @@ class _PlayerState extends ConsumerState<PlayerPage>
         };
       }
     });
-    if (playing && !buffering && failure == null && !ended) {
+    if (!ended) {
+      upNextDismissed = false;
+      if (upNextSibling != null) _cancelUpNext();
+    } else if (!wasEnded) {
+      _maybeStartUpNextCountdown();
+    }
+    if (playing && !buffering && !seeking && failure == null && !ended) {
       if (!_watchClock.isRunning) _watchClock.start();
     } else if (_watchClock.isRunning) {
       _watchClock.stop();
     }
-    if (playing && hideControls == null && controlsVisible && immersive) {
+    if (playing &&
+        !buffering &&
+        !seeking &&
+        hideControls == null &&
+        controlsVisible &&
+        immersive) {
       _scheduleControls();
     }
     final reachedWatched = isPlaybackFinished(position, duration, ended);
-    final pausedNow = wasPlaying && !playing;
+    final pausedNow = wasDisplayPlaying && !displayPlaying && !ended;
     if ((position - lastSaved).abs() >= 5000 ||
         pausedNow ||
         (ended && !wasEnded) ||
@@ -508,6 +745,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
 
   Future<void> _seek(int target) async {
     if (!canSeek) return;
+    _cancelUpNext(dismissed: true);
     final request = ++seekRequest;
     final value = target.clamp(0, duration);
     setState(() => pendingSeek = value);
@@ -591,6 +829,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
       if (immersive) _scheduleControls();
     } else {
       hideControls?.cancel();
+      _cancelUpNext(dismissed: true);
       setState(() {
         screenLocked = true;
         controlsVisible = false;
@@ -604,19 +843,27 @@ class _PlayerState extends ConsumerState<PlayerPage>
     if (!ready || pip || screenLocked || failure != null || speedBoosting) {
       return;
     }
+    final stepMs = seekStepSeconds * 1000;
     final x = doubleTapPosition?.dx ?? width / 2;
     if (x < width / 3) {
       if (!canSeek) return;
-      _seek(max(0, displayedPosition - 10000));
-      _flashAction(Icons.replay_10_rounded, '后退 10 秒');
+      _seek(max(0, displayedPosition - stepMs));
+      _flashAction(
+        replaySeekStepIcon(seekStepSeconds),
+        '后退 $seekStepSeconds 秒',
+      );
     } else if (x > width * 2 / 3) {
       if (!canSeek) return;
-      _seek(min(duration, displayedPosition + 10000));
-      _flashAction(Icons.forward_10_rounded, '前进 10 秒');
+      _seek(min(duration, displayedPosition + stepMs));
+      _flashAction(
+        forwardSeekStepIcon(seekStepSeconds),
+        '前进 $seekStepSeconds 秒',
+      );
     } else {
-      final willPlay = !playing;
+      final wasEnded = ended;
+      final willPlay = wasEnded || !displayPlaying;
       unawaited(() async {
-        if (ended) await _seek(0);
+        if (wasEnded) await _seek(0);
         await command(willPlay ? 'play' : 'pause');
       }());
       _flashAction(
@@ -659,43 +906,59 @@ class _PlayerState extends ConsumerState<PlayerPage>
     if (immersive) _scheduleControls();
   }
 
-  Future<void> _pickSibling() async {
-    if (siblings.length <= 1) return;
-    hideControls?.cancel();
-    final chosen = await showModalBottomSheet<SiblingAsset>(
-      context: context,
-      builder: (sheet) => SafeArea(
-        child: ListView(
-          shrinkWrap: true,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-              child: Text(
-                '切换版本 / 分卷',
-                style: Theme.of(sheet).textTheme.titleMedium,
-              ),
-            ),
-            for (final item in siblings)
-              ListTile(
-                title: Text(item.displayLabel),
-                subtitle: item.duration != null && item.duration! > 0
-                    ? Text(playbackTime(milliseconds(item.duration)))
-                    : null,
-                selected: item.id == widget.id,
-                trailing: item.id == widget.id
-                    ? const Icon(Icons.check_rounded)
-                    : null,
-                onTap: () => Navigator.pop(sheet, item),
-              ),
-          ],
-        ),
-      ),
-    );
-    if (!mounted || exiting) return;
-    if (chosen == null || chosen.id == widget.id) {
-      if (immersive) _scheduleControls();
-      return;
+  void _maybeStartUpNextCountdown() {
+    if (upNextDismissed || upNextSibling != null || !_canAutoAdvance) return;
+    final next = nextSiblingAsset(siblings, widget.id);
+    if (next == null) return;
+    _startUpNextCountdown(next);
+  }
+
+  void _startUpNextCountdown(SiblingAsset next) {
+    if (!_canAutoAdvance) return;
+    upNextTimer?.cancel();
+    setState(() {
+      upNextSibling = next;
+      upNextCountdown = 5;
+    });
+    upNextTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!_canAutoAdvance || upNextSibling == null) {
+        _cancelUpNext();
+        return;
+      }
+      if (upNextCountdown <= 1) {
+        if (!_canAutoAdvance) {
+          _cancelUpNext();
+          return;
+        }
+        final target = upNextSibling!;
+        _cancelUpNext();
+        _playSibling(target);
+      } else {
+        setState(() => upNextCountdown -= 1);
+      }
+    });
+  }
+
+  void _cancelUpNext({bool dismissed = false}) {
+    if (dismissed) upNextDismissed = true;
+    upNextTimer?.cancel();
+    upNextTimer = null;
+    if (upNextSibling != null || upNextCountdown != 0) {
+      if (mounted && !exiting) {
+        setState(() {
+          upNextSibling = null;
+          upNextCountdown = 0;
+        });
+      } else {
+        upNextSibling = null;
+        upNextCountdown = 0;
+      }
     }
+  }
+
+  void _playSibling(SiblingAsset chosen) {
+    if (!mounted || exiting) return;
+    _cancelUpNext();
     final keepFullscreen = fullscreen;
     _closePlayer(resetWindow: !keepFullscreen);
     context.pushReplacement(
@@ -705,6 +968,188 @@ class _PlayerState extends ConsumerState<PlayerPage>
         if (keepFullscreen) 'fullscreen': '1',
       }),
     );
+  }
+
+  Future<void> _pickAudioTrack({bool allowRefresh = true}) async {
+    if (audioMenuOpen || !ready || exiting) return;
+    _cancelUpNext(dismissed: true);
+    audioMenuOpen = true;
+    hideControls?.cancel();
+    var shouldReopen = false;
+    try {
+      final raw =
+          await _channel.invokeListMethod<dynamic>('getAudioTracks') ??
+          const [];
+      if (!mounted || exiting) return;
+      final tracks = parseAudioTracks(raw);
+      final hasOverride = tracks.any((track) => track.override);
+      final choice = await showModalBottomSheet<Object>(
+        context: context,
+        builder: (sheet) => SafeArea(
+          child: ListView(
+            shrinkWrap: true,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                child: Text('音轨', style: Theme.of(sheet).textTheme.titleMedium),
+              ),
+              if (tracks.isEmpty)
+                const ListTile(
+                  leading: Icon(Icons.volume_off_outlined),
+                  title: Text('当前视频无可切换的音轨'),
+                  subtitle: Text('该媒体未包含独立音频轨或仍在解析中'),
+                )
+              else if (tracks.length == 1)
+                ListTile(
+                  leading: const Icon(Icons.audiotrack_rounded),
+                  title: Text(tracks.first.displayTitle(1)),
+                  subtitle: Text(
+                    tracks.first.detailText.isEmpty
+                        ? '当前视频仅 1 条音轨，无需切换'
+                        : '${tracks.first.detailText} · 仅 1 条音轨，无需切换',
+                  ),
+                  selected: true,
+                  trailing: const Icon(Icons.check_rounded),
+                  onTap: () => Navigator.pop(sheet),
+                )
+              else ...[
+                ListTile(
+                  title: const Text('自动（默认）'),
+                  subtitle: const Text('交由播放器自动选择默认音轨'),
+                  selected: !hasOverride,
+                  trailing: !hasOverride
+                      ? const Icon(Icons.check_rounded)
+                      : null,
+                  onTap: () => Navigator.pop(sheet, 'auto'),
+                ),
+                for (var index = 0; index < tracks.length; index++)
+                  Builder(
+                    builder: (context) {
+                      final track = tracks[index];
+                      final detail = [
+                        if (track.detailText.isNotEmpty) track.detailText,
+                        if (!track.supported) '当前设备不支持此音轨',
+                      ].join(' · ');
+                      return ListTile(
+                        title: Text(track.displayTitle(index + 1)),
+                        subtitle: detail.isEmpty ? null : Text(detail),
+                        enabled: track.supported,
+                        selected: track.selected,
+                        trailing: track.selected
+                            ? const Icon(Icons.check_rounded)
+                            : null,
+                        onTap: track.supported
+                            ? () => Navigator.pop(sheet, (index + 1, track))
+                            : null,
+                      );
+                    },
+                  ),
+              ],
+            ],
+          ),
+        ),
+      );
+      if (choice == null || !mounted || exiting) return;
+      if (choice == 'auto') {
+        final applied = await _channel.invokeMethod<bool>('setAudioTrack', {
+          'auto': true,
+        });
+        if (!mounted || exiting) return;
+        if (applied == true) {
+          _flashAction(Icons.audiotrack_rounded, '音轨 · 自动');
+        } else {
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(const SnackBar(content: Text('音轨信息已变更，请重新选择')));
+          shouldReopen = allowRefresh;
+        }
+      } else if (choice is (int, AudioTrackOption)) {
+        final (order, selected) = choice;
+        final applied = await _channel.invokeMethod<bool>('setAudioTrack', {
+          'groupIndex': selected.groupIndex,
+          'trackIndex': selected.trackIndex,
+          if (selected.mediaGeneration != null)
+            'mediaGeneration': selected.mediaGeneration,
+          'id': selected.id,
+          'label': selected.label,
+          'language': selected.language,
+          'channels': selected.channels,
+        });
+        if (!mounted || exiting) return;
+        if (applied == true) {
+          _flashAction(
+            Icons.audiotrack_rounded,
+            '音轨 · ${selected.displayTitle(order)}',
+          );
+        } else {
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(const SnackBar(content: Text('音轨信息已变更，已刷新音轨列表')));
+          shouldReopen = allowRefresh;
+        }
+      }
+    } on PlatformException {
+      if (mounted && !exiting) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('当前设备无法读取或切换音轨')));
+      }
+    } finally {
+      audioMenuOpen = false;
+      if (!shouldReopen && mounted && !exiting && immersive) {
+        _scheduleControls();
+      }
+    }
+    if (shouldReopen && mounted && !exiting) {
+      unawaited(_pickAudioTrack(allowRefresh: false));
+    }
+  }
+
+  Future<void> _pickSibling() async {
+    if (siblingMenuOpen || siblings.length <= 1 || exiting) return;
+    _cancelUpNext(dismissed: true);
+    siblingMenuOpen = true;
+    hideControls?.cancel();
+    SiblingAsset? chosen;
+    try {
+      chosen = await showModalBottomSheet<SiblingAsset>(
+        context: context,
+        builder: (sheet) => SafeArea(
+          child: ListView(
+            shrinkWrap: true,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                child: Text(
+                  '切换版本 / 分卷',
+                  style: Theme.of(sheet).textTheme.titleMedium,
+                ),
+              ),
+              for (final item in siblings)
+                ListTile(
+                  title: Text(item.displayLabel),
+                  subtitle: item.duration != null && item.duration! > 0
+                      ? Text(playbackTime(milliseconds(item.duration)))
+                      : null,
+                  selected: item.id == widget.id,
+                  trailing: item.id == widget.id
+                      ? const Icon(Icons.check_rounded)
+                      : null,
+                  onTap: () => Navigator.pop(sheet, item),
+                ),
+            ],
+          ),
+        ),
+      );
+    } finally {
+      siblingMenuOpen = false;
+    }
+    if (!mounted || exiting) return;
+    if (chosen == null || chosen.id == widget.id) {
+      if (immersive) _scheduleControls();
+      return;
+    }
+    _playSibling(chosen);
   }
 
   void _cancelGestures({bool revertVertical = false}) {
@@ -778,9 +1223,11 @@ class _PlayerState extends ConsumerState<PlayerPage>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state != AppLifecycleState.resumed) {
+    _appForeground = state == AppLifecycleState.resumed;
+    if (!_appForeground) {
       pointers.clear();
       _cancelGestures();
+      _cancelUpNext();
     }
   }
 
@@ -791,9 +1238,10 @@ class _PlayerState extends ConsumerState<PlayerPage>
       if (mounted &&
           playing &&
           !buffering &&
+          !seeking &&
           seekGesture == null &&
           slider == null &&
-          !subtitleMenuOpen) {
+          !_anyModalMenuOpen) {
         setState(() => controlsVisible = false);
       }
     });
@@ -832,7 +1280,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
         if (shouldSync) {
           deltaMs = _watchClock.elapsedMilliseconds;
           _watchClock.reset();
-          if (playing && !buffering && !exiting && !ended) {
+          if (playing && !buffering && !seeking && !exiting && !ended) {
             _watchClock.start();
           }
           _lastRemoteSyncAt = DateTime.now();
@@ -859,16 +1307,18 @@ class _PlayerState extends ConsumerState<PlayerPage>
     }
   }
 
-  Future<void> command(String method, [Object? arg]) async {
+  Future<bool> command(String method, [Object? arg]) async {
     try {
-      if (exiting && method != 'release') return;
+      if (exiting && method != 'release') return false;
       await _channel.invokeMethod<void>(method, arg);
+      return true;
     } on PlatformException {
       if (mounted) {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(const SnackBar(content: Text('当前设备无法完成此播放器操作')));
       }
+      return false;
     }
   }
 
@@ -932,167 +1382,366 @@ class _PlayerState extends ConsumerState<PlayerPage>
       if (text == null) return;
       data = {'id': track.id, 'text': text, 'name': track.name};
     }
-    if (!mounted || generation != subtitleGeneration) return;
-    await _channel.invokeMethod<bool>('setSubtitle', data);
-    if (!mounted || generation != subtitleGeneration) return;
-    setState(() {
-      selectedSubtitle = track.id;
-      loadedSubtitles[track.id] = data;
+    if (!mounted || exiting || generation != subtitleGeneration) return;
+    final opEpoch = _subtitleOps.bumpEpoch();
+    await _subtitleOps.enqueue(() async {
+      if (!mounted ||
+          exiting ||
+          generation != subtitleGeneration ||
+          opEpoch != _subtitleOps.epoch) {
+        return;
+      }
+      final switchingTrack = selectedSubtitle != track.id;
+      final targetOffsetMs = switchingTrack ? 0 : subtitleOffsetMs;
+      final needsForceReload =
+          appliedSubtitleOffsets[track.id] != null &&
+          appliedSubtitleOffsets[track.id] != targetOffsetMs;
+      final payloadText = targetOffsetMs == 0
+          ? data['text']!
+          : shiftWebVtt(data['text']!, targetOffsetMs / 1000.0);
+      await _channel.invokeMethod<bool>('setSubtitle', {
+        'id': data['id']!,
+        'name': data['name']!,
+        'text': payloadText,
+        if (needsForceReload) 'forceReload': true,
+      });
+      appliedSubtitleOffsets[track.id] = targetOffsetMs;
+      if (!mounted || exiting || generation != subtitleGeneration) return;
+      setState(() {
+        selectedSubtitle = track.id;
+        if (switchingTrack) subtitleOffsetMs = 0;
+        loadedSubtitles[track.id] = data;
+      });
     });
   }
 
+  void _scheduleSubtitleOffsetApply() {
+    final id = selectedSubtitle;
+    if (id == null || id == 'off' || !loadedSubtitles.containsKey(id)) return;
+    final targetOffsetMs = subtitleOffsetMs;
+    final epoch = _subtitleOps.bumpEpoch();
+    subtitleOffsetTimer?.cancel();
+    subtitleOffsetTimer = Timer(const Duration(milliseconds: 220), () {
+      subtitleOffsetTimer = null;
+      unawaited(_enqueueSubtitleOffset(id, targetOffsetMs, epoch));
+    });
+  }
+
+  Future<void> _enqueueSubtitleOffset(
+    String id,
+    int targetOffsetMs,
+    int epoch,
+  ) {
+    return _subtitleOps.enqueue(() async {
+      if (!mounted ||
+          exiting ||
+          selectedSubtitle != id ||
+          epoch != _subtitleOps.epoch) {
+        return;
+      }
+      final raw = loadedSubtitles[id];
+      if (raw == null) return;
+      if (appliedSubtitleOffsets[id] == targetOffsetMs) return;
+      final shifted = shiftWebVtt(raw['text']!, targetOffsetMs / 1000.0);
+      try {
+        await _channel.invokeMethod<bool>('setSubtitle', {
+          'id': raw['id']!,
+          'name': raw['name']!,
+          'text': shifted,
+          'forceReload': true,
+        });
+        appliedSubtitleOffsets[id] = targetOffsetMs;
+      } on PlatformException {
+        if (!mounted ||
+            exiting ||
+            selectedSubtitle != id ||
+            epoch != _subtitleOps.epoch) {
+          return;
+        }
+        final fallback = appliedSubtitleOffsets[id] ?? 0;
+        setState(() => subtitleOffsetMs = fallback);
+        _refreshSubtitleSheet?.call();
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('字幕时间轴调整失败，请重试')));
+      }
+    });
+  }
+
+  void _restoreDisplayedSubtitleOffset() {
+    if (!mounted || exiting) return;
+    final effective = resolvedSubtitleOffsetMs(
+      selectedSubtitle,
+      appliedSubtitleOffsets,
+    );
+    if (subtitleOffsetMs != effective) {
+      setState(() => subtitleOffsetMs = effective);
+      _refreshSubtitleSheet?.call();
+    }
+  }
+
   Future<void> _subtitles() async {
-    if (subtitleMenuOpen) return;
+    if (subtitleMenuOpen || exiting) return;
+    _cancelUpNext(dismissed: true);
     subtitleMenuOpen = true;
+    hideControls?.cancel();
     try {
       final tracks = await _tracks();
       if (!mounted || exiting) return;
       final choice = await showModalBottomSheet<Object>(
         context: context,
         builder: (context) => StatefulBuilder(
-          builder: (sheetContext, setSheetState) => SafeArea(
-            child: ListView(
-              shrinkWrap: true,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-                  child: Text(
-                    '字幕',
-                    style: Theme.of(sheetContext).textTheme.titleMedium,
+          builder: (sheetContext, setSheetState) {
+            _refreshSubtitleSheet = () {
+              if (sheetContext.mounted) setSheetState(() {});
+            };
+            final hasActiveSubtitle =
+                selectedSubtitle != null &&
+                selectedSubtitle != 'off' &&
+                loadedSubtitles.containsKey(selectedSubtitle);
+            void updateOffset(int nextMs) {
+              final clamped = clampSubtitleOffsetMs(nextMs);
+              if (clamped == subtitleOffsetMs) return;
+              setState(() => subtitleOffsetMs = clamped);
+              setSheetState(() {});
+              _scheduleSubtitleOffsetApply();
+            }
+
+            return SafeArea(
+              child: ListView(
+                shrinkWrap: true,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                    child: Text(
+                      '字幕',
+                      style: Theme.of(sheetContext).textTheme.titleMedium,
+                    ),
                   ),
-                ),
-                ListTile(
-                  title: const Text('关闭字幕'),
-                  selected: selectedSubtitle == 'off',
-                  trailing: selectedSubtitle == 'off'
-                      ? const Icon(Icons.check)
-                      : null,
-                  onTap: () => Navigator.pop(sheetContext, 'off'),
-                ),
-                if (tracks.isEmpty) const ListTile(title: Text('没有可用的外挂字幕')),
-                for (final track in tracks)
-                  Builder(
-                    builder: (context) {
-                      final active = isSubtitleTrackSelected(
-                        track,
-                        selectedSubtitle,
-                      );
-                      final details = subtitleTrackDetails(track, tracks);
-                      return ListTile(
-                        title: Text(track.name),
-                        subtitle: details.isEmpty
-                            ? null
-                            : Text(
-                                details,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
+                  ListTile(
+                    title: const Text('关闭字幕'),
+                    selected: selectedSubtitle == 'off',
+                    trailing: selectedSubtitle == 'off'
+                        ? const Icon(Icons.check)
+                        : null,
+                    onTap: () => Navigator.pop(sheetContext, 'off'),
+                  ),
+                  if (tracks.isEmpty) const ListTile(title: Text('没有可用的外挂字幕')),
+                  for (final track in tracks)
+                    Builder(
+                      builder: (context) {
+                        final active = isSubtitleTrackSelected(
+                          track,
+                          selectedSubtitle,
+                        );
+                        final details = subtitleTrackDetails(track, tracks);
+                        return ListTile(
+                          title: Text(track.name),
+                          subtitle: details.isEmpty
+                              ? null
+                              : Text(
+                                  details,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                          selected: active,
+                          trailing: active ? const Icon(Icons.check) : null,
+                          enabled: track.playable,
+                          onTap: track.playable
+                              ? () => Navigator.pop(sheetContext, track)
+                              : null,
+                        );
+                      },
+                    ),
+                  const Divider(height: 16),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '字幕字号',
+                          style: Theme.of(sheetContext).textTheme.labelLarge,
+                        ),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
+                          children: [
+                            for (final (label, scale) in const [
+                              ('偏小', 0.85),
+                              ('标准', 1.0),
+                              ('偏大', 1.25),
+                              ('特大', 1.5),
+                            ])
+                              ChoiceChip(
+                                label: Text(label),
+                                selected: (subtitleScale - scale).abs() < 0.01,
+                                onSelected: (_) {
+                                  subtitleScale = scale;
+                                  setSheetState(() {});
+                                  unawaited(_applySubtitleStyle());
+                                  unawaited(
+                                    repo.db
+                                        .setSetting('subtitle_scale', '$scale')
+                                        .catchError((Object _) {}),
+                                  );
+                                },
                               ),
-                        selected: active,
-                        trailing: active ? const Icon(Icons.check) : null,
-                        enabled: track.playable,
-                        onTap: track.playable
-                            ? () => Navigator.pop(sheetContext, track)
-                            : null,
-                      );
-                    },
-                  ),
-                const Divider(height: 16),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        '字幕字号',
-                        style: Theme.of(sheetContext).textTheme.labelLarge,
-                      ),
-                      const SizedBox(height: 8),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 6,
-                        children: [
-                          for (final (label, scale) in const [
-                            ('偏小', 0.85),
-                            ('标准', 1.0),
-                            ('偏大', 1.25),
-                            ('特大', 1.5),
-                          ])
-                            ChoiceChip(
-                              label: Text(label),
-                              selected: (subtitleScale - scale).abs() < 0.01,
-                              onSelected: (_) {
-                                subtitleScale = scale;
-                                setSheetState(() {});
-                                unawaited(_applySubtitleStyle());
-                                unawaited(
-                                  repo.db
-                                      .setSetting('subtitle_scale', '$scale')
-                                      .catchError((Object _) {}),
-                                );
-                              },
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+                        Text(
+                          '字幕位置',
+                          style: Theme.of(sheetContext).textTheme.labelLarge,
+                        ),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
+                          children: [
+                            for (final (label, bottom) in const [
+                              ('常规', 0.08),
+                              ('抬高', 0.16),
+                            ])
+                              ChoiceChip(
+                                label: Text(label),
+                                selected:
+                                    (subtitleBottom - bottom).abs() < 0.01,
+                                onSelected: (_) {
+                                  subtitleBottom = bottom;
+                                  setSheetState(() {});
+                                  unawaited(_applySubtitleStyle());
+                                  unawaited(
+                                    repo.db
+                                        .setSetting(
+                                          'subtitle_bottom',
+                                          '$bottom',
+                                        )
+                                        .catchError((Object _) {}),
+                                  );
+                                },
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+                        Row(
+                          children: [
+                            Text(
+                              '时间轴偏移',
+                              style: Theme.of(
+                                sheetContext,
+                              ).textTheme.labelLarge,
                             ),
-                        ],
-                      ),
-                      const SizedBox(height: 12),
-                      Text(
-                        '字幕位置',
-                        style: Theme.of(sheetContext).textTheme.labelLarge,
-                      ),
-                      const SizedBox(height: 8),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 6,
-                        children: [
-                          for (final (label, bottom) in const [
-                            ('常规', 0.08),
-                            ('抬高', 0.16),
-                          ])
-                            ChoiceChip(
-                              label: Text(label),
-                              selected: (subtitleBottom - bottom).abs() < 0.01,
-                              onSelected: (_) {
-                                subtitleBottom = bottom;
-                                setSheetState(() {});
-                                unawaited(_applySubtitleStyle());
-                                unawaited(
-                                  repo.db
-                                      .setSetting('subtitle_bottom', '$bottom')
-                                      .catchError((Object _) {}),
-                                );
-                              },
+                            const Spacer(),
+                            if (!hasActiveSubtitle)
+                              Text(
+                                '开启外挂字幕后可微调',
+                                style: Theme.of(
+                                  sheetContext,
+                                ).textTheme.bodySmall,
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            OutlinedButton(
+                              onPressed:
+                                  hasActiveSubtitle &&
+                                      subtitleOffsetMs > minSubtitleOffsetMs
+                                  ? () => updateOffset(
+                                      subtitleOffsetMs - subtitleOffsetStepMs,
+                                    )
+                                  : null,
+                              child: const Text('-0.5s'),
                             ),
-                        ],
-                      ),
-                      const SizedBox(height: 8),
-                    ],
+                            Chip(
+                              label: Text(
+                                formatSubtitleOffset(subtitleOffsetMs),
+                                style: const TextStyle(
+                                  fontFeatures: [FontFeature.tabularFigures()],
+                                ),
+                              ),
+                            ),
+                            OutlinedButton(
+                              onPressed:
+                                  hasActiveSubtitle &&
+                                      subtitleOffsetMs < maxSubtitleOffsetMs
+                                  ? () => updateOffset(
+                                      subtitleOffsetMs + subtitleOffsetStepMs,
+                                    )
+                                  : null,
+                              child: const Text('+0.5s'),
+                            ),
+                            TextButton(
+                              onPressed:
+                                  hasActiveSubtitle && subtitleOffsetMs != 0
+                                  ? () => updateOffset(0)
+                                  : null,
+                              child: const Text('重置'),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                      ],
+                    ),
                   ),
-                ),
-              ],
-            ),
-          ),
+                ],
+              ),
+            );
+          },
         ),
       );
+      _refreshSubtitleSheet = null;
       if (choice == null || !mounted) return;
+      subtitleOffsetTimer?.cancel();
+      subtitleOffsetTimer = null;
       final generation = ++subtitleGeneration;
       if (choice == 'off') {
-        await _channel.invokeMethod<void>('clearSubtitle');
-        if (!mounted || exiting) return;
-        setState(() => selectedSubtitle = 'off');
+        final clearEpoch = _subtitleOps.bumpEpoch();
+        await _subtitleOps.enqueue(() async {
+          if (!mounted || exiting || clearEpoch != _subtitleOps.epoch) return;
+          await _channel.invokeMethod<void>('clearSubtitle');
+        });
+        if (!mounted || exiting || generation != subtitleGeneration) return;
+        setState(() {
+          selectedSubtitle = 'off';
+          subtitleOffsetMs = 0;
+        });
         await repo.db.setSetting(_subtitlePref, 'off');
       } else if (choice is SubtitleTrack) {
         await _selectSubtitle(choice, generation, notifyRebuild: true);
         if (mounted && selectedSubtitle == choice.id) {
           await repo.db.setSetting(_subtitlePref, choice.id);
+        } else {
+          _restoreDisplayedSubtitleOffset();
         }
       }
     } catch (error) {
+      _restoreDisplayedSubtitleOffset();
       if (mounted) {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text(errorText(error))));
       }
     } finally {
+      _refreshSubtitleSheet = null;
       subtitleMenuOpen = false;
+      if (subtitleOffsetTimer != null) {
+        subtitleOffsetTimer?.cancel();
+        subtitleOffsetTimer = null;
+        final id = selectedSubtitle;
+        if (id != null && id != 'off' && loadedSubtitles.containsKey(id)) {
+          unawaited(
+            _enqueueSubtitleOffset(id, subtitleOffsetMs, _subtitleOps.epoch),
+          );
+        }
+      }
+      if (mounted && !exiting && immersive) _scheduleControls();
     }
   }
 
@@ -1101,10 +1750,18 @@ class _PlayerState extends ConsumerState<PlayerPage>
     exiting = true;
     speedBoosting = false;
     subtitleGeneration++;
+    _subtitleOps.bumpEpoch();
+    _refreshSubtitleSheet = null;
     verticalGestureId++;
     hideControls?.cancel();
     hideLockButton?.cancel();
     actionFeedbackTimer?.cancel();
+    subtitleOffsetTimer?.cancel();
+    subtitleOffsetTimer = null;
+    upNextTimer?.cancel();
+    upNextTimer = null;
+    upNextSibling = null;
+    upNextCountdown = 0;
     _watchClock.stop();
     unawaited(_save(forceSync: true));
     unawaited(subscription?.cancel());
@@ -1131,6 +1788,9 @@ class _PlayerState extends ConsumerState<PlayerPage>
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<int>(climaxVersionProvider, (_, _) {
+      unawaited(_refreshCompanionLocal());
+    });
     final isLandscape =
         MediaQuery.orientationOf(context) == Orientation.landscape;
     if (landscape != isLandscape) {
@@ -1155,6 +1815,12 @@ class _PlayerState extends ConsumerState<PlayerPage>
         }
       });
     }
+    final showLoadingOverlay =
+        !pip &&
+        (dialing || (seeking ? seekLoading : buffering)) &&
+        failure == null &&
+        seekPreview == null &&
+        slider == null;
     final video = ColoredBox(
       color: Colors.black,
       child: Stack(
@@ -1229,6 +1895,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
                           slider == null &&
                           pointers.length == 1 &&
                           inGestureArea(x)) {
+                        _cancelUpNext(dismissed: true);
                         seekGesture = SeekGesture(
                           pendingSeek ?? position,
                           x,
@@ -1284,13 +1951,44 @@ class _PlayerState extends ConsumerState<PlayerPage>
                 );
               },
             ),
-          if (!pip &&
-              (dialing || buffering) &&
-              failure == null &&
-              seekPreview == null &&
-              slider == null)
-            const IgnorePointer(
-              child: Center(child: CircularProgressIndicator()),
+          if (showLoadingOverlay)
+            IgnorePointer(
+              child: Center(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.72),
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 12,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2.4,
+                            color: Colors.white,
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Text(
+                          dialing ? '正在加载…' : '缓冲中…',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
             ),
           if (!pip && !widget.follow && (seekPreview != null || slider != null))
             IgnorePointer(
@@ -1413,43 +2111,37 @@ class _PlayerState extends ConsumerState<PlayerPage>
               ),
             ),
           if (!pip &&
+              !showLoadingOverlay &&
               seekPreview == null &&
               verticalPreviewLevel == null &&
               actionFeedbackLabel != null)
             IgnorePointer(
               child: Center(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: Colors.black87,
-                    borderRadius: BorderRadius.circular(16),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 20),
+                  child: ActionFeedbackPill(
+                    icon: actionFeedbackIcon,
+                    label: actionFeedbackLabel!,
                   ),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 18,
-                      vertical: 12,
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        if (actionFeedbackIcon != null) ...[
-                          Icon(
-                            actionFeedbackIcon,
-                            color: Colors.white,
-                            size: 20,
-                          ),
-                          const SizedBox(width: 8),
-                        ],
-                        Text(
-                          actionFeedbackLabel!,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 15,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
+                ),
+              ),
+            ),
+          if (!pip &&
+              !isImmersive &&
+              !screenLocked &&
+              upNextSibling != null &&
+              failure == null)
+            Positioned(
+              left: 10,
+              right: 10,
+              bottom: 10,
+              child: Align(
+                alignment: Alignment.bottomRight,
+                child: UpNextOverlay(
+                  countdownSeconds: upNextCountdown,
+                  label: upNextSibling!.displayLabel,
+                  onPlayNow: () => _playSibling(upNextSibling!),
+                  onCancel: () => _cancelUpNext(dismissed: true),
                 ),
               ),
             ),
@@ -1522,8 +2214,14 @@ class _PlayerState extends ConsumerState<PlayerPage>
                 max: max(1, duration).toDouble(),
                 semanticFormatterCallback: (value) =>
                     spokenPlaybackTime(value.round()),
+                onChangeStart: canSeek && seekGesture == null
+                    ? (_) => _cancelUpNext(dismissed: true)
+                    : null,
                 onChanged: canSeek && seekGesture == null
-                    ? (value) => setState(() => slider = value)
+                    ? (value) {
+                        _cancelUpNext(dismissed: true);
+                        setState(() => slider = value);
+                      }
                     : null,
                 onChangeEnd: (value) {
                   setState(() => slider = null);
@@ -1537,21 +2235,48 @@ class _PlayerState extends ConsumerState<PlayerPage>
         ),
         PlayerControlBar(
           ready: ready,
-          playing: playing,
+          playing: displayPlaying,
           canSeek: canSeek,
           fullscreen: isImmersive,
           showSubtitle: !widget.follow,
           subtitleActive: selectedSubtitle != null && selectedSubtitle != 'off',
           speed: speed,
+          seekStepSeconds: seekStepSeconds,
           onPlayPause: () async {
-            if (ended) await _seek(0);
-            await command(playing ? 'pause' : 'play');
+            if (ended) {
+              await _seek(0);
+              if (!mounted || exiting) return;
+              await command('play');
+              return;
+            }
+            final willPlay = !displayPlaying;
+            await command(willPlay ? 'play' : 'pause');
           },
-          onReplay10: () => _seek(max(0, displayedPosition - 10000)),
-          onForward10: () => _seek(min(duration, displayedPosition + 10000)),
-          onSpeedOpened: () => hideControls?.cancel(),
-          onSpeedCanceled: _scheduleControls,
+          onReplay10: () {
+            _seek(max(0, displayedPosition - seekStepSeconds * 1000));
+            _flashAction(
+              replaySeekStepIcon(seekStepSeconds),
+              '后退 $seekStepSeconds 秒',
+            );
+          },
+          onForward10: () {
+            _seek(min(duration, displayedPosition + seekStepSeconds * 1000));
+            _flashAction(
+              forwardSeekStepIcon(seekStepSeconds),
+              '前进 $seekStepSeconds 秒',
+            );
+          },
+          onSpeedOpened: () {
+            _cancelUpNext(dismissed: true);
+            speedMenuOpen = true;
+            hideControls?.cancel();
+          },
+          onSpeedCanceled: () {
+            speedMenuOpen = false;
+            _scheduleControls();
+          },
           onSpeedSelected: (value) {
+            speedMenuOpen = false;
             setState(() => speed = value);
             command('setSpeed', value);
             unawaited(
@@ -1562,8 +2287,8 @@ class _PlayerState extends ConsumerState<PlayerPage>
             _scheduleControls();
           },
           onSubtitle: _subtitles,
+          onAudio: _pickAudioTrack,
           onFullscreen: _fullscreen,
-          onPip: () => command('enterPip'),
         ),
       ],
     );
@@ -1610,6 +2335,11 @@ class _PlayerState extends ConsumerState<PlayerPage>
                           : Icons.aspect_ratio_rounded,
                     ),
                   ),
+                  IconButton(
+                    tooltip: '画中画',
+                    onPressed: ready ? () => command('enterPip') : null,
+                    icon: const Icon(Icons.picture_in_picture_alt),
+                  ),
                 ],
               ),
         body: pip
@@ -1623,6 +2353,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
                       (controlsVisible ||
                           !playing ||
                           buffering ||
+                          seeking ||
                           slider != null)) ...[
                     Positioned(
                       left: 0,
@@ -1682,12 +2413,42 @@ class _PlayerState extends ConsumerState<PlayerPage>
                                   ),
                                 ),
                                 IconButton(
-                                  tooltip: '锁定屏幕',
+                                  tooltip: '画中画',
                                   color: Colors.white,
-                                  onPressed: _toggleScreenLock,
-                                  icon: const Icon(Icons.lock_open_rounded),
+                                  onPressed: ready
+                                      ? () => command('enterPip')
+                                      : null,
+                                  icon: const Icon(
+                                    Icons.picture_in_picture_alt,
+                                  ),
                                 ),
                               ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    Positioned(
+                      left: max(
+                        20.0,
+                        MediaQuery.systemGestureInsetsOf(context).left + 8,
+                      ),
+                      top: 0,
+                      bottom: 0,
+                      child: SafeArea(
+                        child: Center(
+                          child: SizedBox(
+                            width: 44,
+                            height: 44,
+                            child: Material(
+                              color: Colors.black54,
+                              shape: const CircleBorder(),
+                              child: IconButton(
+                                tooltip: '锁定屏幕',
+                                color: Colors.white,
+                                onPressed: _toggleScreenLock,
+                                icon: const Icon(Icons.lock_open_rounded),
+                              ),
                             ),
                           ),
                         ),
@@ -1719,21 +2480,46 @@ class _PlayerState extends ConsumerState<PlayerPage>
                       ),
                     ),
                   ],
-                  if (screenLocked && lockButtonVisible)
+                  if (!screenLocked && upNextSibling != null && failure == null)
                     Positioned(
                       left: 16,
+                      right: 16,
+                      bottom: showCodec && decoder.isNotEmpty ? 124 : 104,
+                      child: SafeArea(
+                        top: false,
+                        child: Align(
+                          alignment: Alignment.bottomRight,
+                          child: UpNextOverlay(
+                            countdownSeconds: upNextCountdown,
+                            label: upNextSibling!.displayLabel,
+                            onPlayNow: () => _playSibling(upNextSibling!),
+                            onCancel: () => _cancelUpNext(dismissed: true),
+                          ),
+                        ),
+                      ),
+                    ),
+                  if (screenLocked && lockButtonVisible)
+                    Positioned(
+                      left: max(
+                        20.0,
+                        MediaQuery.systemGestureInsetsOf(context).left + 8,
+                      ),
                       top: 0,
                       bottom: 0,
                       child: SafeArea(
                         child: Center(
-                          child: Material(
-                            color: Colors.black87,
-                            shape: const CircleBorder(),
-                            child: IconButton(
-                              tooltip: '解锁屏幕',
-                              color: Colors.white,
-                              onPressed: _toggleScreenLock,
-                              icon: const Icon(Icons.lock_rounded),
+                          child: SizedBox(
+                            width: 44,
+                            height: 44,
+                            child: Material(
+                              color: Colors.black87,
+                              shape: const CircleBorder(),
+                              child: IconButton(
+                                tooltip: '解锁屏幕',
+                                color: Colors.white,
+                                onPressed: _toggleScreenLock,
+                                icon: const Icon(Icons.lock_rounded),
+                              ),
                             ),
                           ),
                         ),
@@ -1742,37 +2528,246 @@ class _PlayerState extends ConsumerState<PlayerPage>
                 ],
               )
             : SafeArea(
-                child: Column(
-                  children: [
-                    Flexible(
-                      child: LayoutBuilder(
-                        builder: (context, bounds) => SizedBox(
-                          width: bounds.maxWidth,
-                          height: min(
-                            bounds.maxHeight,
-                            bounds.maxWidth * 9 / 16,
-                          ),
-                          child: ColoredBox(
-                            color: Colors.black,
-                            child: Center(
-                              child: AspectRatio(
-                                aspectRatio: 16 / 9,
-                                child: video,
-                              ),
-                            ),
-                          ),
+                child: LayoutBuilder(
+                  builder: (context, bounds) {
+                    final videoBox = SizedBox(
+                      width: bounds.maxWidth,
+                      height: min(
+                        bounds.maxHeight * 0.42,
+                        bounds.maxWidth * 9 / 16,
+                      ),
+                      child: ColoredBox(
+                        color: Colors.black,
+                        child: Center(
+                          child: AspectRatio(aspectRatio: 16 / 9, child: video),
                         ),
                       ),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
-                      child: controls,
-                    ),
-                  ],
+                    );
+                    if (bounds.maxHeight < 420) {
+                      return ListView(
+                        padding: EdgeInsets.zero,
+                        children: [
+                          videoBox,
+                          Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 10),
+                            child: controls,
+                          ),
+                          const Divider(height: 1),
+                          _buildPortraitCompanion(context, shrinkWrap: true),
+                        ],
+                      );
+                    }
+                    return Column(
+                      children: [
+                        videoBox,
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          child: controls,
+                        ),
+                        const Divider(height: 1),
+                        Expanded(child: _buildPortraitCompanion(context)),
+                      ],
+                    );
+                  },
                 ),
               ),
       ),
     );
+  }
+
+  Widget _buildPortraitCompanion(
+    BuildContext context, {
+    bool shrinkWrap = false,
+  }) {
+    final t = context.peach;
+    final aid = _targetAssetId;
+
+    return ListView(
+      shrinkWrap: shrinkWrap,
+      physics: shrinkWrap ? const NeverScrollableScrollPhysics() : null,
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 28),
+      children: [
+        if (aid != null)
+          Material(
+            color: t.surfaceElevated,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(PeachTheme.radiusLg),
+              side: BorderSide(
+                color: climaxCount > 0
+                    ? t.accent.withValues(alpha: 0.45)
+                    : t.border,
+              ),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        width: 40,
+                        height: 40,
+                        decoration: BoxDecoration(
+                          color: t.accentSoft,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Icon(
+                          Icons.local_fire_department_rounded,
+                          color: t.accent,
+                          size: 22,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '记一次高潮',
+                              style: Theme.of(context).textTheme.titleMedium
+                                  ?.copyWith(fontWeight: FontWeight.w600),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              climaxCount > 0
+                                  ? '当前已记 $climaxCount 次 · 开启同步后自动同步到 Peach'
+                                  : '记录精彩时刻，与 Peach 双向同步',
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      FilledButton.icon(
+                        onPressed: climaxBusy ? null : () => _recordClimax(1),
+                        icon: const Icon(
+                          Icons.local_fire_department_rounded,
+                          size: 18,
+                        ),
+                        label: Text(
+                          climaxCount > 0 ? '记一次（$climaxCount）' : '记一次高潮',
+                        ),
+                      ),
+                      if (climaxCount > 0)
+                        OutlinedButton.icon(
+                          onPressed: climaxBusy
+                              ? null
+                              : () => _recordClimax(-1),
+                          icon: const Icon(Icons.undo_rounded, size: 17),
+                          label: const Text('撤销 -1'),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        if (siblings.length > 1) ...[
+          const SizedBox(height: 16),
+          const PeachSectionHeader(title: '版本 / 分卷'),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final sibling in siblings)
+                ChoiceChip(
+                  label: Text(sibling.displayLabel),
+                  selected: sibling.id == widget.id,
+                  onSelected: sibling.id == widget.id
+                      ? null
+                      : (_) => _playSibling(sibling),
+                ),
+            ],
+          ),
+        ],
+        if (relatedItems.isNotEmpty) ...[
+          const SizedBox(height: 18),
+          const PeachSectionHeader(title: '相关推荐'),
+          const SizedBox(height: 10),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            clipBehavior: Clip.none,
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                for (final related in relatedItems) ...[
+                  SizedBox(
+                    width: 156,
+                    child: AssetCard(
+                      related,
+                      onTap: () => _openRelatedItem(related),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Future<void> _openRelatedItem(Asset related) async {
+    if (_openingRelated || exiting) return;
+    _openingRelated = true;
+    _resumeWhenReady = false;
+    final inFlightMedia = _pendingSetMedia;
+    final inFlightAutoPlay = _pendingSetMediaAutoPlay;
+    final shouldResume = displayPlaying || dialing || inFlightAutoPlay;
+    try {
+      if (inFlightMedia != null && inFlightAutoPlay) {
+        try {
+          await inFlightMedia;
+        } catch (_) {}
+        if (!mounted || exiting || !identical(_owner, this)) return;
+        if (failure == null) {
+          final paused = await command('pause');
+          if (!paused || !mounted || exiting || !identical(_owner, this)) {
+            return;
+          }
+          playWhenReady = false;
+        }
+      } else if (ready && displayPlaying) {
+        final paused = await command('pause');
+        if (!paused || !mounted || exiting || !identical(_owner, this)) {
+          return;
+        }
+        playWhenReady = false;
+      }
+      await context.push('/item/${related.id}');
+    } finally {
+      _openingRelated = false;
+    }
+    if (shouldResume &&
+        mounted &&
+        !exiting &&
+        identical(_owner, this) &&
+        _appForeground &&
+        !pip &&
+        !screenLocked &&
+        !ended &&
+        failure == null &&
+        (ModalRoute.of(context)?.isCurrent ?? true)) {
+      if (ready) {
+        unawaited(
+          command('play').then((ok) {
+            if (ok && mounted && !exiting) playWhenReady = true;
+          }),
+        );
+      } else {
+        _resumeWhenReady = true;
+      }
+    }
   }
 }
 
@@ -1802,6 +2797,494 @@ String subtitleTrackDetails(SubtitleTrack track, List<SubtitleTrack> all) => [
     track.fileName,
 ].join(' · ');
 
+const List<int> seekStepOptions = [5, 10, 15, 30];
+const int defaultSeekStepSeconds = 10;
+
+int parseSeekStepSeconds(String? raw) {
+  final parsed = int.tryParse((raw ?? '').trim());
+  if (parsed != null && seekStepOptions.contains(parsed)) {
+    return parsed;
+  }
+  return defaultSeekStepSeconds;
+}
+
+IconData replaySeekStepIcon(int seconds) => switch (seconds) {
+  5 => Icons.replay_5_rounded,
+  10 => Icons.replay_10_rounded,
+  30 => Icons.replay_30_rounded,
+  _ => Icons.replay_rounded,
+};
+
+IconData forwardSeekStepIcon(int seconds) => switch (seconds) {
+  5 => Icons.forward_5_rounded,
+  10 => Icons.forward_10_rounded,
+  30 => Icons.forward_30_rounded,
+  _ => Icons.forward_rounded,
+};
+
+SiblingAsset? nextSiblingAsset(List<SiblingAsset> siblings, int currentId) {
+  if (siblings.length <= 1) return null;
+  final index = siblings.indexWhere((item) => item.id == currentId);
+  if (index < 0 || index + 1 >= siblings.length) return null;
+  final current = siblings[index];
+  final next = siblings[index + 1];
+  if (current.partLabel.trim().isEmpty || next.partLabel.trim().isEmpty) {
+    return null;
+  }
+  if (current.editionLabel.trim() != next.editionLabel.trim()) {
+    return null;
+  }
+  return next;
+}
+
+int resolvedSubtitleOffsetMs(
+  String? activeSubtitleId,
+  Map<String, int> appliedOffsets,
+) {
+  if (activeSubtitleId == null || activeSubtitleId == 'off') return 0;
+  return appliedOffsets[activeSubtitleId] ?? 0;
+}
+
+class SubtitleOffsetCoordinator {
+  Future<void> _queue = Future<void>.value();
+  int _epoch = 0;
+
+  int get epoch => _epoch;
+
+  int bumpEpoch() => ++_epoch;
+
+  Future<T> enqueue<T>(Future<T> Function() action) {
+    final completer = Completer<T>();
+    _queue = _queue.then((_) async {
+      try {
+        completer.complete(await action());
+      } catch (error, stackTrace) {
+        completer.completeError(error, stackTrace);
+      }
+    });
+    return completer.future;
+  }
+}
+
+const int minSubtitleOffsetMs = -10000;
+const int maxSubtitleOffsetMs = 10000;
+const int subtitleOffsetStepMs = 500;
+
+int clampSubtitleOffsetMs(int offsetMs) {
+  final snapped =
+      (offsetMs / subtitleOffsetStepMs).round() * subtitleOffsetStepMs;
+  return snapped.clamp(minSubtitleOffsetMs, maxSubtitleOffsetMs);
+}
+
+String formatSubtitleOffset(int offsetMs) {
+  final clamped = clampSubtitleOffsetMs(offsetMs);
+  if (clamped == 0) return '0.0s';
+  final sign = clamped > 0 ? '+' : '-';
+  final seconds = (clamped.abs() / 1000).toStringAsFixed(1);
+  return '$sign${seconds}s';
+}
+
+final _vttCueTimingLinePattern = RegExp(
+  r'^(\s*)((?:\d{2,}:)?\d{2}:\d{2}[.,]\d{3})(\s*-->\s*)((?:\d{2,}:)?\d{2}:\d{2}[.,]\d{3})(.*)$',
+);
+
+bool _isVttNonCueBlockHeader(String firstTrimmed) {
+  bool matchesKeyword(String keyword) =>
+      firstTrimmed == keyword ||
+      firstTrimmed.startsWith('$keyword ') ||
+      firstTrimmed.startsWith('$keyword\t');
+  return matchesKeyword('WEBVTT') ||
+      matchesKeyword('NOTE') ||
+      matchesKeyword('STYLE') ||
+      matchesKeyword('REGION');
+}
+
+int? parseVttTimestampMs(String timestamp) {
+  final normalized = timestamp.trim().replaceAll(',', '.');
+  final dotIndex = normalized.lastIndexOf('.');
+  if (dotIndex < 0) return null;
+  final msPart = normalized.substring(dotIndex + 1);
+  if (msPart.length != 3) return null;
+  final millis = int.tryParse(msPart);
+  if (millis == null || millis < 0) return null;
+  final parts = normalized.substring(0, dotIndex).split(':');
+  if (parts.length == 2) {
+    final minutes = int.tryParse(parts[0]);
+    final seconds = int.tryParse(parts[1]);
+    if (minutes == null || seconds == null || minutes < 0 || seconds < 0) {
+      return null;
+    }
+    return ((minutes * 60) + seconds) * 1000 + millis;
+  }
+  if (parts.length == 3) {
+    final hours = int.tryParse(parts[0]);
+    final minutes = int.tryParse(parts[1]);
+    final seconds = int.tryParse(parts[2]);
+    if (hours == null ||
+        minutes == null ||
+        seconds == null ||
+        hours < 0 ||
+        minutes < 0 ||
+        seconds < 0) {
+      return null;
+    }
+    return (((hours * 60) + minutes) * 60 + seconds) * 1000 + millis;
+  }
+  return null;
+}
+
+String formatVttTimestampMs(int totalMs) {
+  final safe = max(0, totalMs);
+  final hours = safe ~/ 3600000;
+  final minutes = (safe % 3600000) ~/ 60000;
+  final seconds = (safe % 60000) ~/ 1000;
+  final millis = safe % 1000;
+  return '${hours.toString().padLeft(2, '0')}:'
+      '${minutes.toString().padLeft(2, '0')}:'
+      '${seconds.toString().padLeft(2, '0')}.'
+      '${millis.toString().padLeft(3, '0')}';
+}
+
+String shiftWebVtt(String vtt, double offsetSeconds) {
+  final offsetMs = clampSubtitleOffsetMs((offsetSeconds * 1000).round());
+  if (offsetMs == 0) return vtt;
+  final bom = vtt.startsWith('\uFEFF') ? '\uFEFF' : '';
+  final body = bom.isEmpty ? vtt : vtt.substring(1);
+  if (body.isEmpty) return vtt;
+  final eol = body.contains('\r\n') ? '\r\n' : '\n';
+  final hasTrailingNewline = body.endsWith('\n') || body.endsWith('\r');
+  final rawLines = body
+      .replaceAll('\r\n', '\n')
+      .replaceAll('\r', '\n')
+      .split('\n');
+  final blocks = <List<String>>[];
+  var current = <String>[];
+  for (final line in rawLines) {
+    if (line.trim().isEmpty) {
+      if (current.isNotEmpty) {
+        blocks.add(current);
+        current = <String>[];
+      }
+    } else {
+      current.add(line);
+    }
+  }
+  if (current.isNotEmpty) blocks.add(current);
+
+  final outputBlocks = <String>[];
+  for (final block in blocks) {
+    final firstTrimmed = block.first.trim();
+    if (_isVttNonCueBlockHeader(firstTrimmed)) {
+      outputBlocks.add(block.join(eol));
+      continue;
+    }
+    var timingIndex = -1;
+    RegExpMatch? timingMatch = _vttCueTimingLinePattern.firstMatch(block[0]);
+    if (timingMatch != null) {
+      timingIndex = 0;
+    } else if (block.length >= 2 && !block[0].contains('-->')) {
+      timingMatch = _vttCueTimingLinePattern.firstMatch(block[1]);
+      if (timingMatch != null) timingIndex = 1;
+    }
+    if (timingIndex < 0 || timingMatch == null) {
+      outputBlocks.add(block.join(eol));
+      continue;
+    }
+    final startMs = parseVttTimestampMs(timingMatch.group(2)!);
+    final endMs = parseVttTimestampMs(timingMatch.group(4)!);
+    if (startMs == null || endMs == null) {
+      outputBlocks.add(block.join(eol));
+      continue;
+    }
+    final shiftedEndMs = endMs + offsetMs;
+    if (shiftedEndMs <= 0) {
+      // Drop cues whose shifted end falls at or before 00:00:00.000.
+      continue;
+    }
+    final shiftedStartMs = max(0, startMs + offsetMs);
+    final updatedLines = List<String>.of(block);
+    updatedLines[timingIndex] =
+        '${timingMatch.group(1)}${formatVttTimestampMs(shiftedStartMs)}'
+        '${timingMatch.group(3)}${formatVttTimestampMs(shiftedEndMs)}'
+        '${timingMatch.group(5)}';
+    outputBlocks.add(updatedLines.join(eol));
+  }
+  final joined = outputBlocks.join('$eol$eol');
+  return '$bom$joined${hasTrailingNewline && joined.isNotEmpty ? eol : ''}';
+}
+
+class AudioTrackOption {
+  const AudioTrackOption({
+    required this.groupIndex,
+    required this.trackIndex,
+    this.mediaGeneration,
+    this.id = '',
+    this.language = '',
+    this.label = '',
+    this.channels,
+    this.bitrate,
+    this.codec = '',
+    this.selected = false,
+    this.supported = true,
+    this.override = false,
+  });
+
+  final int groupIndex, trackIndex;
+  final int? mediaGeneration;
+  final String id, language, label, codec;
+  final int? channels, bitrate;
+  final bool selected, supported, override;
+
+  String displayTitle(int order) {
+    final trimmedLabel = label.trim();
+    final langLabel = _audioLanguageLabel(language);
+    if (trimmedLabel.isNotEmpty) {
+      if (langLabel.isNotEmpty &&
+          !trimmedLabel.toLowerCase().contains(langLabel.toLowerCase())) {
+        return '$trimmedLabel · $langLabel';
+      }
+      return trimmedLabel;
+    }
+    if (langLabel.isNotEmpty) return '$langLabel · 音轨 $order';
+    return '音轨 $order';
+  }
+
+  String get detailText {
+    final parts = <String>[];
+    if (channels != null && channels! > 0) {
+      parts.add(switch (channels) {
+        1 => '单声道',
+        2 => '立体声',
+        6 => '5.1 声道',
+        8 => '7.1 声道',
+        _ => '$channels 声道',
+      });
+    }
+    if (bitrate != null && bitrate! > 0) {
+      parts.add('${(bitrate! / 1000).round()} kbps');
+    }
+    final cleanCodec = codec.trim();
+    if (cleanCodec.isNotEmpty) {
+      parts.add(cleanCodec.replaceFirst('audio/', '').toUpperCase());
+    }
+    return parts.join(' · ');
+  }
+}
+
+String _audioLanguageLabel(String raw) {
+  final code = raw.trim().toLowerCase();
+  if (code.isEmpty || code == 'und') return '';
+  final base = code.split(RegExp(r'[-_]')).first;
+  return switch (base) {
+    'zh' || 'chi' || 'zho' => '中文',
+    'ja' || 'jpn' => '日语',
+    'en' || 'eng' => '英语',
+    'ko' || 'kor' => '韩语',
+    'fr' || 'fra' || 'fre' => '法语',
+    'de' || 'deu' || 'ger' => '德语',
+    'es' || 'spa' => '西班牙语',
+    'ru' || 'rus' => '俄语',
+    _ => code.toUpperCase(),
+  };
+}
+
+List<AudioTrackOption> parseAudioTracks(List<dynamic> raw) {
+  final tracks = <AudioTrackOption>[];
+  for (final item in raw) {
+    if (item is! Map) continue;
+    final groupIndex = integer(item['groupIndex']);
+    final trackIndex = integer(item['trackIndex']);
+    if (groupIndex == null || trackIndex == null) continue;
+    tracks.add(
+      AudioTrackOption(
+        groupIndex: groupIndex,
+        trackIndex: trackIndex,
+        mediaGeneration: integer(item['mediaGeneration']),
+        id: string(item['id']),
+        language: string(item['language']),
+        label: string(item['label']),
+        channels: integer(item['channels']),
+        bitrate: integer(item['bitrate']),
+        codec: string(item['codec']),
+        selected: flag(item['selected']),
+        supported: item['supported'] == null || flag(item['supported']),
+        override: flag(item['override']),
+      ),
+    );
+  }
+  return tracks;
+}
+
+class ActionFeedbackPill extends StatelessWidget {
+  const ActionFeedbackPill({this.icon, required this.label, super.key});
+
+  final IconData? icon;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: Colors.black87,
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (icon != null) ...[
+              Icon(icon, color: Colors.white, size: 20),
+              const SizedBox(width: 8),
+            ],
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class UpNextOverlay extends StatelessWidget {
+  const UpNextOverlay({
+    required this.countdownSeconds,
+    required this.label,
+    required this.onPlayNow,
+    required this.onCancel,
+    super.key,
+  });
+
+  final int countdownSeconds;
+  final String label;
+  final VoidCallback onPlayNow;
+  final VoidCallback onCancel;
+
+  @override
+  Widget build(BuildContext context) {
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 340),
+      child: Material(
+        color: const Color(0xE6141417),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: const BorderSide(color: Colors.white24),
+        ),
+        elevation: 4,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 10, 10, 8),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  const Icon(
+                    Icons.skip_next_rounded,
+                    color: Colors.white,
+                    size: 18,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      '$countdownSeconds 秒后播放下一卷 · $label',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        fontFeatures: [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  TextButton(
+                    style: TextButton.styleFrom(
+                      foregroundColor: Colors.white70,
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                    ),
+                    onPressed: onCancel,
+                    child: const Text('取消'),
+                  ),
+                  const SizedBox(width: 6),
+                  FilledButton(
+                    style: FilledButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                    ),
+                    onPressed: onPlayNow,
+                    child: const Text('立即播放'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SeekStepIcon extends StatelessWidget {
+  const _SeekStepIcon({required this.seconds, required this.forward});
+
+  final int seconds;
+  final bool forward;
+
+  @override
+  Widget build(BuildContext context) {
+    if (seconds == 5 || seconds == 10 || seconds == 30) {
+      return Icon(
+        forward ? forwardSeekStepIcon(seconds) : replaySeekStepIcon(seconds),
+      );
+    }
+    final baseIcon = Icon(Icons.replay_rounded, size: 24);
+    return SizedBox(
+      width: 24,
+      height: 24,
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          if (forward)
+            Transform.flip(flipX: true, child: baseIcon)
+          else
+            baseIcon,
+          Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: Text(
+              '$seconds',
+              textScaler: TextScaler.noScaling,
+              style: const TextStyle(
+                fontSize: 8.5,
+                fontWeight: FontWeight.w800,
+                height: 1,
+                fontFeatures: [FontFeature.tabularFigures()],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class PlayerControlBar extends StatelessWidget {
   const PlayerControlBar({
     required this.ready,
@@ -1811,6 +3294,7 @@ class PlayerControlBar extends StatelessWidget {
     required this.showSubtitle,
     required this.subtitleActive,
     required this.speed,
+    this.seekStepSeconds = defaultSeekStepSeconds,
     required this.onPlayPause,
     required this.onReplay10,
     required this.onForward10,
@@ -1818,106 +3302,149 @@ class PlayerControlBar extends StatelessWidget {
     required this.onSpeedCanceled,
     required this.onSpeedSelected,
     required this.onSubtitle,
+    this.onAudio,
     required this.onFullscreen,
-    required this.onPip,
+    this.onPip,
     super.key,
   });
 
   final bool ready, playing, canSeek, fullscreen, showSubtitle, subtitleActive;
   final double speed;
+  final int seekStepSeconds;
   final VoidCallback onPlayPause,
       onReplay10,
       onForward10,
       onSpeedOpened,
       onSpeedCanceled,
       onSubtitle,
-      onFullscreen,
-      onPip;
+      onFullscreen;
+  final VoidCallback? onAudio, onPip;
   final ValueChanged<double> onSpeedSelected;
 
   @override
   Widget build(BuildContext context) {
     final compact = VisualDensity.compact;
-    const constraints = BoxConstraints(minWidth: 40, minHeight: 44);
+    const constraints = BoxConstraints(minWidth: 36, minHeight: 44);
     final accent = Theme.of(context).colorScheme.primary;
+    Widget slot(Widget child) => Expanded(child: Center(child: child));
+    // Order: 后退、快进、倍速、暂停（物理居中）、字幕、音频、全屏（最右）
     return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
       children: [
-        IconButton(
-          tooltip: playing ? '暂停' : '播放',
-          visualDensity: compact,
-          constraints: constraints,
-          onPressed: ready ? onPlayPause : null,
-          icon: Icon(playing ? Icons.pause : Icons.play_arrow),
-        ),
-        IconButton(
-          tooltip: '后退 10 秒',
-          visualDensity: compact,
-          constraints: constraints,
-          onPressed: canSeek ? onReplay10 : null,
-          icon: const Icon(Icons.replay_10),
-        ),
-        IconButton(
-          tooltip: '前进 10 秒',
-          visualDensity: compact,
-          constraints: constraints,
-          onPressed: canSeek ? onForward10 : null,
-          icon: const Icon(Icons.forward_10),
-        ),
-        PopupMenuButton<double>(
-          tooltip: '播放倍速',
-          enabled: ready,
-          initialValue: speed,
-          itemBuilder: (_) => [
-            for (final value in [0.75, 1.0, 1.25, 1.5, 2.0])
-              CheckedPopupMenuItem(
-                value: value,
-                checked: speed == value,
-                child: Text('$value×'),
-              ),
-          ],
-          onOpened: onSpeedOpened,
-          onCanceled: onSpeedCanceled,
-          onSelected: onSpeedSelected,
-          child: ConstrainedBox(
+        slot(
+          IconButton(
+            tooltip: '后退 $seekStepSeconds 秒',
+            visualDensity: compact,
             constraints: constraints,
-            child: Center(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 6),
-                child: Text(
-                  '${speed == speed.roundToDouble() ? speed.toInt() : speed}×',
-                  style: const TextStyle(
-                    fontFeatures: [FontFeature.tabularFigures()],
+            padding: EdgeInsets.zero,
+            onPressed: canSeek ? onReplay10 : null,
+            icon: _SeekStepIcon(seconds: seekStepSeconds, forward: false),
+          ),
+        ),
+        slot(
+          IconButton(
+            tooltip: '前进 $seekStepSeconds 秒',
+            visualDensity: compact,
+            constraints: constraints,
+            padding: EdgeInsets.zero,
+            onPressed: canSeek ? onForward10 : null,
+            icon: _SeekStepIcon(seconds: seekStepSeconds, forward: true),
+          ),
+        ),
+        slot(
+          PopupMenuButton<double>(
+            tooltip: '播放倍速',
+            enabled: ready,
+            initialValue: speed,
+            itemBuilder: (_) => [
+              for (final value in [0.75, 1.0, 1.25, 1.5, 2.0])
+                CheckedPopupMenuItem(
+                  value: value,
+                  checked: speed == value,
+                  child: Text('$value×'),
+                ),
+            ],
+            onOpened: onSpeedOpened,
+            onCanceled: onSpeedCanceled,
+            onSelected: onSpeedSelected,
+            child: ConstrainedBox(
+              constraints: constraints,
+              child: Center(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 2),
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      '${speed == speed.roundToDouble() ? speed.toInt() : speed}×',
+                      maxLines: 1,
+                      softWrap: false,
+                      style: const TextStyle(
+                        fontFeatures: [FontFeature.tabularFigures()],
+                      ),
+                    ),
                   ),
                 ),
               ),
             ),
           ),
         ),
-        if (showSubtitle)
+        slot(
           IconButton(
-            tooltip: '字幕',
+            tooltip: playing ? '暂停' : '播放',
             visualDensity: compact,
             constraints: constraints,
-            onPressed: ready ? onSubtitle : null,
-            color: subtitleActive ? accent : null,
+            padding: EdgeInsets.zero,
+            iconSize: 28,
+            onPressed: ready ? onPlayPause : null,
             icon: Icon(
-              subtitleActive ? Icons.subtitles : Icons.subtitles_outlined,
+              playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
             ),
           ),
-        IconButton(
-          tooltip: fullscreen ? '退出全屏' : '全屏',
-          visualDensity: compact,
-          constraints: constraints,
-          onPressed: onFullscreen,
-          icon: Icon(fullscreen ? Icons.fullscreen_exit : Icons.fullscreen),
         ),
-        IconButton(
-          tooltip: '画中画',
-          visualDensity: compact,
-          constraints: constraints,
-          onPressed: ready ? onPip : null,
-          icon: const Icon(Icons.picture_in_picture_alt),
+        if (showSubtitle)
+          slot(
+            IconButton(
+              tooltip: '字幕',
+              visualDensity: compact,
+              constraints: constraints,
+              padding: EdgeInsets.zero,
+              onPressed: ready ? onSubtitle : null,
+              color: subtitleActive ? accent : null,
+              icon: Icon(
+                subtitleActive ? Icons.subtitles : Icons.subtitles_outlined,
+              ),
+            ),
+          ),
+        if (onAudio != null)
+          slot(
+            IconButton(
+              tooltip: '音轨',
+              visualDensity: compact,
+              constraints: constraints,
+              padding: EdgeInsets.zero,
+              onPressed: ready ? onAudio : null,
+              icon: const Icon(Icons.audiotrack_outlined),
+            ),
+          ),
+        if (onPip != null)
+          slot(
+            IconButton(
+              tooltip: '画中画',
+              visualDensity: compact,
+              constraints: constraints,
+              padding: EdgeInsets.zero,
+              onPressed: ready ? onPip : null,
+              icon: const Icon(Icons.picture_in_picture_alt),
+            ),
+          ),
+        slot(
+          IconButton(
+            tooltip: fullscreen ? '退出全屏' : '全屏',
+            visualDensity: compact,
+            constraints: constraints,
+            padding: EdgeInsets.zero,
+            onPressed: onFullscreen,
+            icon: Icon(fullscreen ? Icons.fullscreen_exit : Icons.fullscreen),
+          ),
         ),
       ],
     );

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show ScrollCacheExtent;
@@ -11,6 +12,112 @@ import '../data/repository.dart';
 import '../theme/peach_theme.dart';
 import 'common.dart';
 
+enum WatchFilter {
+  all('', '全部'),
+  unwatched('unwatched', '仅未看'),
+  watched('watched', '仅已看');
+
+  const WatchFilter(this.key, this.label);
+  final String key;
+  final String label;
+
+  static WatchFilter fromKey(String value) => switch (value) {
+    'unwatched' => WatchFilter.unwatched,
+    'watched' => WatchFilter.watched,
+    _ => WatchFilter.all,
+  };
+}
+
+List<Asset> buildRandomDeck(
+  List<Asset> candidates,
+  Set<int> watchedIds, {
+  WatchFilter filter = WatchFilter.all,
+  Set<int> excludeIds = const {},
+  bool onlyFresh = false,
+  int? avoidFirstId,
+  Random? random,
+}) {
+  if (candidates.isEmpty) return const [];
+  final rng = random ?? Random();
+  final unique = <Asset>[];
+  final seen = <int>{};
+  for (final item in candidates) {
+    if (seen.add(item.id)) unique.add(item);
+  }
+  List<Asset> shuffled(List<Asset> source) {
+    final copy = List<Asset>.of(source);
+    copy.shuffle(rng);
+    return copy;
+  }
+
+  final ordered = switch (filter) {
+    WatchFilter.unwatched => shuffled(
+      unique.where((item) => !watchedIds.contains(item.id)).toList(),
+    ),
+    WatchFilter.watched => shuffled(
+      unique.where((item) => watchedIds.contains(item.id)).toList(),
+    ),
+    WatchFilter.all => [
+      ...shuffled(
+        unique.where((item) => !watchedIds.contains(item.id)).toList(),
+      ),
+      ...shuffled(
+        unique.where((item) => watchedIds.contains(item.id)).toList(),
+      ),
+    ],
+  };
+  if (ordered.isEmpty) return const [];
+  if (excludeIds.isNotEmpty) {
+    final fresh = ordered
+        .where((item) => !excludeIds.contains(item.id))
+        .toList();
+    if (fresh.isNotEmpty) {
+      if (onlyFresh) return fresh;
+      final older = ordered
+          .where((item) => excludeIds.contains(item.id))
+          .toList();
+      return [...fresh, ...older];
+    }
+  }
+  if (avoidFirstId != null &&
+      ordered.length > 1 &&
+      ordered.first.id == avoidFirstId) {
+    final first = ordered.removeAt(0);
+    ordered.add(first);
+  }
+  return ordered;
+}
+
+Asset? pickRandomCandidate(
+  List<Asset> candidates,
+  Set<int> watchedIds, {
+  WatchFilter filter = WatchFilter.all,
+  Set<int> excludeIds = const {},
+  Random? random,
+}) {
+  final deck = buildRandomDeck(
+    candidates,
+    watchedIds,
+    filter: filter,
+    excludeIds: excludeIds,
+    random: random,
+  );
+  return deck.isEmpty ? null : deck.first;
+}
+
+List<Asset> _parseAssets(Object? raw) {
+  final list = <Asset>[];
+  for (final row in objects(raw)) {
+    if (row['id'] is! int) continue;
+    try {
+      list.add(Asset.fromJson(row));
+    } catch (_) {
+      // Skip malformed rows defensively.
+    }
+  }
+  return list;
+}
+
 class HomePage extends ConsumerStatefulWidget {
   const HomePage({super.key});
   @override
@@ -21,6 +128,9 @@ class _HomeState extends ConsumerState<HomePage> {
   int revision = 0;
   int recentRevision = 0;
   int syncedProgress = -1;
+  bool _pickingRandom = false;
+  final Set<int> _seenRandomIds = {};
+  int? _lastRandomId;
 
   void _syncProgressIfChanged() {
     final current = ref.read(repoProvider).progressVersion;
@@ -36,6 +146,84 @@ class _HomeState extends ConsumerState<HomePage> {
   Future<void> _pushAndSync(String location) async {
     await context.push(location);
     if (mounted) _syncProgressIfChanged();
+  }
+
+  Future<void> _pickRandom() async {
+    if (_pickingRandom) return;
+    setState(() => _pickingRandom = true);
+    final repo = ref.read(repoProvider);
+    List<Asset> candidates = const [];
+    Object? failure;
+    try {
+      final data = await repo.api.json('/api/items', {
+        'sort': 'rand',
+        'limit': '60',
+        'count': '0',
+      });
+      candidates = _parseAssets(data['items']);
+    } catch (err) {
+      failure = err;
+      try {
+        final fallback = await repo.catalog({'sort': 'new'}, 0);
+        if (fallback.items.isNotEmpty) {
+          candidates = fallback.items;
+          failure = null;
+        }
+      } catch (_) {}
+    }
+    Set<int> watched = const {};
+    try {
+      watched = ref.read(watchedIdsProvider).value ?? await repo.watchedIds();
+    } catch (_) {}
+    if (!mounted) return;
+    setState(() => _pickingRandom = false);
+    final fullPool = buildRandomDeck(candidates, watched);
+    if (fullPool.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(failure != null ? errorText(failure) : '媒体库暂无可推荐的作品'),
+        ),
+      );
+      return;
+    }
+    if (fullPool.every((item) => _seenRandomIds.contains(item.id))) {
+      _seenRandomIds.clear();
+    }
+    final deck = buildRandomDeck(
+      fullPool,
+      watched,
+      excludeIds: _seenRandomIds,
+      onlyFresh: true,
+      avoidFirstId: _lastRandomId,
+    );
+    final choice = await _showRandomRecommendationSheet(
+      context,
+      deck: deck,
+      allCandidates: fullPool,
+      watchedIds: watched,
+      scopeLabel: '全片库 · 优先未看',
+      onSeen: (id) {
+        _seenRandomIds.add(id);
+        _lastRandomId = id;
+      },
+      onCycleReset: () => _seenRandomIds.clear(),
+    );
+    if (!mounted || choice == null) return;
+    if (choice.play) {
+      final asset = choice.asset;
+      await _pushAndSync(
+        route('/play', {
+          'id': '${asset.followItemId ?? asset.id}',
+          'title': asset.title,
+          if (asset.followItemId != null) ...{
+            'follow': '1',
+            'asset': '${asset.id}',
+          },
+        }),
+      );
+    } else {
+      await _pushAndSync('/item/${choice.asset.id}');
+    }
   }
 
   @override
@@ -63,11 +251,15 @@ class _HomeState extends ConsumerState<HomePage> {
           children: [
             const PeachBrandMark(size: 28, elevated: false),
             const SizedBox(width: 10),
-            Text(
-              '桃匣',
-              style: Theme.of(
-                context,
-              ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w700),
+            Flexible(
+              child: Text(
+                'PeachCine',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(
+                  context,
+                ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w700),
+              ),
             ),
           ],
         ),
@@ -87,6 +279,12 @@ class _HomeState extends ConsumerState<HomePage> {
       ),
       body: RefreshIndicator(
         onRefresh: () async {
+          await repo.syncQuietly().timeout(
+            const Duration(seconds: 8),
+            onTimeout: () => false,
+          );
+          if (!mounted) return;
+          _seenRandomIds.clear();
           setState(() {
             revision++;
             recentRevision++;
@@ -187,25 +385,73 @@ class _HomeState extends ConsumerState<HomePage> {
               ),
             ),
             const SizedBox(height: 12),
-            Row(
-              children: [
-                Expanded(
-                  child: _ShortcutTile(
-                    icon: Icons.bookmark_outline_rounded,
-                    label: '稍后再看',
-                    onTap: () => _pushAndSync('/saved/later'),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: _ShortcutTile(
-                    icon: Icons.favorite_outline_rounded,
-                    label: '想要',
-                    onTap: () => _pushAndSync('/saved/want'),
-                  ),
-                ),
-              ],
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final laterTile = _ShortcutTile(
+                  icon: Icons.bookmark_outline_rounded,
+                  label: '稍后再看',
+                  onTap: () => _pushAndSync('/saved/later'),
+                );
+                final wantTile = _ShortcutTile(
+                  icon: Icons.favorite_outline_rounded,
+                  label: '想要',
+                  onTap: () => _pushAndSync('/saved/want'),
+                );
+                final playlistTile = _ShortcutTile(
+                  icon: Icons.queue_music_rounded,
+                  label: '播放列表',
+                  onTap: () => _pushAndSync('/playlists'),
+                );
+                final statsTile = _ShortcutTile(
+                  icon: Icons.bar_chart_rounded,
+                  label: '统计榜单',
+                  onTap: () => _pushAndSync('/stats'),
+                );
+                if (constraints.maxWidth >= 640) {
+                  return IntrinsicHeight(
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Expanded(child: laterTile),
+                        const SizedBox(width: 10),
+                        Expanded(child: wantTile),
+                        const SizedBox(width: 10),
+                        Expanded(child: playlistTile),
+                        const SizedBox(width: 10),
+                        Expanded(child: statsTile),
+                      ],
+                    ),
+                  );
+                }
+                return Column(
+                  children: [
+                    IntrinsicHeight(
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Expanded(child: laterTile),
+                          const SizedBox(width: 10),
+                          Expanded(child: wantTile),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    IntrinsicHeight(
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Expanded(child: playlistTile),
+                          const SizedBox(width: 10),
+                          Expanded(child: statsTile),
+                        ],
+                      ),
+                    ),
+                  ],
+                );
+              },
             ),
+            const SizedBox(height: 10),
+            _RandomBannerTile(busy: _pickingRandom, onTap: _pickRandom),
             const SizedBox(height: 24),
             PeachSectionHeader(
               title: '继续观看',
@@ -592,6 +838,10 @@ class _ShortcutTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = context.peach;
+    final scaledFont = MediaQuery.textScalerOf(
+      context,
+    ).scale(Theme.of(context).textTheme.bodyMedium?.fontSize ?? 14);
+    final compact = scaledFont >= 20 || MediaQuery.sizeOf(context).width < 360;
     return Material(
       color: t.surfaceElevated,
       shape: RoundedRectangleBorder(
@@ -602,7 +852,10 @@ class _ShortcutTile extends StatelessWidget {
         borderRadius: BorderRadius.circular(PeachTheme.radiusMd),
         onTap: onTap,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          padding: EdgeInsets.symmetric(
+            horizontal: compact ? 12 : 14,
+            vertical: 12,
+          ),
           child: Row(
             children: [
               Icon(icon, size: 19, color: t.accent),
@@ -610,16 +863,429 @@ class _ShortcutTile extends StatelessWidget {
               Expanded(
                 child: Text(
                   label,
-                  maxLines: 1,
+                  maxLines: 2,
                   overflow: TextOverflow.ellipsis,
-                  style: Theme.of(
-                    context,
-                  ).textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w500),
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    fontWeight: FontWeight.w500,
+                    height: 1.25,
+                  ),
                 ),
               ),
-              Icon(Icons.chevron_right_rounded, size: 18, color: t.inkTertiary),
+              if (!compact) ...[
+                const SizedBox(width: 4),
+                Icon(
+                  Icons.chevron_right_rounded,
+                  size: 18,
+                  color: t.inkTertiary,
+                ),
+              ],
             ],
           ),
+        ),
+      ),
+    );
+  }
+}
+
+class _RandomBannerTile extends StatelessWidget {
+  const _RandomBannerTile({required this.busy, required this.onTap});
+
+  final bool busy;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = context.peach;
+    return Material(
+      color: t.surfaceElevated,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(PeachTheme.radiusMd),
+        side: BorderSide(color: t.border),
+      ),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(PeachTheme.radiusMd),
+        onTap: busy ? null : onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          child: Row(
+            children: [
+              Container(
+                width: 36,
+                height: 36,
+                decoration: BoxDecoration(
+                  color: t.accentSoft,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: busy
+                    ? Center(
+                        child: SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: t.accent,
+                          ),
+                        ),
+                      )
+                    : Icon(
+                        Icons.auto_awesome_rounded,
+                        size: 19,
+                        color: t.accent,
+                      ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '随便看',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '不知道看什么？随机推荐一部',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(
+                        context,
+                      ).textTheme.bodySmall?.copyWith(color: t.inkSecondary),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              Icon(Icons.chevron_right_rounded, size: 19, color: t.inkTertiary),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+typedef _RandomSheetChoice = ({Asset asset, bool play});
+
+Future<_RandomSheetChoice?> _showRandomRecommendationSheet(
+  BuildContext context, {
+  required List<Asset> deck,
+  required List<Asset> allCandidates,
+  required Set<int> watchedIds,
+  required String scopeLabel,
+  required ValueChanged<int> onSeen,
+  required VoidCallback onCycleReset,
+}) {
+  return showModalBottomSheet<_RandomSheetChoice>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    showDragHandle: true,
+    builder: (_) => _RandomRecommendationSheet(
+      initialDeck: deck,
+      allCandidates: allCandidates,
+      watchedIds: watchedIds,
+      scopeLabel: scopeLabel,
+      onSeen: onSeen,
+      onCycleReset: onCycleReset,
+    ),
+  );
+}
+
+class _RandomRecommendationSheet extends StatefulWidget {
+  const _RandomRecommendationSheet({
+    required this.initialDeck,
+    required this.allCandidates,
+    required this.watchedIds,
+    required this.scopeLabel,
+    required this.onSeen,
+    required this.onCycleReset,
+  });
+
+  final List<Asset> initialDeck;
+  final List<Asset> allCandidates;
+  final Set<int> watchedIds;
+  final String scopeLabel;
+  final ValueChanged<int> onSeen;
+  final VoidCallback onCycleReset;
+
+  @override
+  State<_RandomRecommendationSheet> createState() =>
+      _RandomRecommendationSheetState();
+}
+
+class _RandomRecommendationSheetState
+    extends State<_RandomRecommendationSheet> {
+  late List<Asset> _deck = List<Asset>.of(widget.initialDeck);
+  int _index = 0;
+  bool _reshuffled = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.onSeen(_deck.first.id);
+  }
+
+  void _next() {
+    if (widget.allCandidates.length <= 1) return;
+    final currentId = _deck[_index].id;
+    if (_index + 1 < _deck.length) {
+      setState(() {
+        _index++;
+        _reshuffled = false;
+      });
+      widget.onSeen(_deck[_index].id);
+      return;
+    }
+    final nextDeck = List<Asset>.of(widget.allCandidates)..shuffle();
+    if (nextDeck.length > 1 && nextDeck.first.id == currentId) {
+      final moved = nextDeck.removeAt(0);
+      nextDeck.add(moved);
+    }
+    widget.onCycleReset();
+    setState(() {
+      _deck = nextDeck;
+      _index = 0;
+      _reshuffled = true;
+    });
+    widget.onSeen(_deck.first.id);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = context.peach;
+    final current = _deck[_index];
+    final watched = widget.watchedIds.contains(current.id);
+    final canShuffle = widget.allCandidates.length > 1;
+    final scaledBody = MediaQuery.textScalerOf(context).scale(14);
+    final stackActions =
+        scaledBody >= 21 || MediaQuery.sizeOf(context).width < 340;
+
+    return SafeArea(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.auto_awesome_rounded, size: 20, color: t.accent),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '随便看',
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                      Text(
+                        '${widget.scopeLabel} · 第 ${_index + 1} / ${_deck.length} 部',
+                        style: Theme.of(
+                          context,
+                        ).textTheme.bodySmall?.copyWith(color: t.inkSecondary),
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: '关闭推荐',
+                  onPressed: () => Navigator.of(context).pop(),
+                  icon: const Icon(Icons.close_rounded),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Stack(
+              children: [
+                PeachImage(
+                  current.cover(0),
+                  key: ValueKey(current.id),
+                  ratio: 1.5,
+                  borderRadius: PeachTheme.radiusLg,
+                ),
+                if (watched)
+                  Positioned(
+                    left: 8,
+                    top: 8,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: const Color(0xCC110E13),
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(
+                          color: t.leaf.withValues(alpha: 0.6),
+                        ),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7,
+                          vertical: 3,
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.check_circle_rounded,
+                              size: 12,
+                              color: t.leaf,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              '已看',
+                              style: Theme.of(context).textTheme.labelSmall
+                                  ?.copyWith(
+                                    color: Colors.white,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                if (current.duration != null && current.duration! > 0)
+                  Positioned(
+                    right: 8,
+                    bottom: 8,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: const Color(0xCC110E13),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7,
+                          vertical: 3,
+                        ),
+                        child: Text(
+                          playbackTime(milliseconds(current.duration)),
+                          style: Theme.of(context).textTheme.labelSmall
+                              ?.copyWith(
+                                color: Colors.white,
+                                fontFeatures: const [
+                                  FontFeature.tabularFigures(),
+                                ],
+                              ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            Text(
+              current.title,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                fontWeight: FontWeight.w600,
+                height: 1.3,
+              ),
+            ),
+            if (current.code?.isNotEmpty == true ||
+                current.releaseDate?.isNotEmpty == true ||
+                current.studio?.isNotEmpty == true) ...[
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  if (current.code?.isNotEmpty == true)
+                    PeachMetaChip(current.code!, highlighted: true),
+                  if (current.releaseDate?.isNotEmpty == true)
+                    PeachMetaChip(current.releaseDate!),
+                  if (current.studio?.isNotEmpty == true)
+                    PeachMetaChip(current.studio!),
+                ],
+              ),
+            ],
+            if (!canShuffle) ...[
+              const SizedBox(height: 10),
+              Text(
+                '当前筛选范围仅 1 部候选作品',
+                style: Theme.of(
+                  context,
+                ).textTheme.bodySmall?.copyWith(color: t.inkSecondary),
+              ),
+            ] else if (_reshuffled) ...[
+              const SizedBox(height: 10),
+              Text(
+                '已轮完本轮候选，已为你重新洗牌',
+                style: Theme.of(
+                  context,
+                ).textTheme.bodySmall?.copyWith(color: t.accentText),
+              ),
+            ],
+            const SizedBox(height: 16),
+            if (stackActions)
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  FilledButton.icon(
+                    onPressed: () => Navigator.of(
+                      context,
+                    ).pop((asset: current, play: false)),
+                    icon: const Icon(Icons.open_in_new_rounded, size: 19),
+                    label: const Text('查看详情'),
+                  ),
+                  const SizedBox(height: 8),
+                  OutlinedButton.icon(
+                    onPressed: canShuffle ? _next : null,
+                    icon: const Icon(Icons.refresh_rounded, size: 19),
+                    label: const Text('换一部'),
+                  ),
+                  if (current.medium == 'video') ...[
+                    const SizedBox(height: 8),
+                    FilledButton.tonalIcon(
+                      onPressed: () => Navigator.of(
+                        context,
+                      ).pop((asset: current, play: true)),
+                      icon: const Icon(Icons.play_arrow_rounded, size: 20),
+                      label: const Text('立即播放'),
+                    ),
+                  ],
+                ],
+              )
+            else ...[
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: canShuffle ? _next : null,
+                      icon: const Icon(Icons.refresh_rounded, size: 19),
+                      label: const Text('换一部'),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed: () => Navigator.of(
+                        context,
+                      ).pop((asset: current, play: false)),
+                      icon: const Icon(Icons.open_in_new_rounded, size: 19),
+                      label: const Text('查看详情'),
+                    ),
+                  ),
+                ],
+              ),
+              if (current.medium == 'video') ...[
+                const SizedBox(height: 8),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.tonalIcon(
+                    onPressed: () =>
+                        Navigator.of(context).pop((asset: current, play: true)),
+                    icon: const Icon(Icons.play_arrow_rounded, size: 20),
+                    label: const Text('立即播放'),
+                  ),
+                ),
+              ],
+            ],
+          ],
         ),
       ),
     );
@@ -643,8 +1309,23 @@ class CatalogPageView extends ConsumerStatefulWidget {
 class _CatalogPageState extends ConsumerState<CatalogPageView> {
   final _query = TextEditingController();
   final _scroll = ScrollController();
-  String keyword = '', sort = 'new', library = '';
+  String keyword = '', sort = 'new', library = '', watchFilter = '';
+  bool _pickingRandom = false;
+  int _randomRequestId = 0;
+  final Set<int> _seenRandomIds = {};
+  int? _lastRandomId;
   late String tag = widget.initialTag ?? '';
+
+  (String, String, String, String, String?, String?) get _filterSnapshot =>
+      (keyword, library, tag, watchFilter, widget.scope, widget.scopeKind);
+
+  void _invalidateRandomPick() {
+    _randomRequestId++;
+    _pickingRandom = false;
+    _seenRandomIds.clear();
+    _lastRandomId = null;
+  }
+
   late Future<Json> libraries = ref
       .read(repoProvider)
       .api
@@ -854,6 +1535,7 @@ class _CatalogPageState extends ConsumerState<CatalogPageView> {
     FocusManager.instance.primaryFocus?.unfocus();
     keyword = value.trim();
     searchVersion++;
+    _invalidateRandomPick();
     setState(() {
       searchOptions = [];
       tags = _facets();
@@ -865,15 +1547,22 @@ class _CatalogPageState extends ConsumerState<CatalogPageView> {
     if (mounted) await _load(reset: true);
   }
 
-  Future<void> _refreshCatalog() {
+  Future<void> _refreshCatalog() async {
     final repo = ref.read(repoProvider);
     repo.clearMissingImages();
     ref.read(imageEpochProvider.notifier).state++;
+    _invalidateRandomPick();
     setState(() {
       libraries = repo.api.json('/api/libraries');
       tags = _facets();
     });
-    return _load(reset: true);
+    await Future.wait([
+      repo.syncQuietly().timeout(
+        const Duration(seconds: 8),
+        onTimeout: () => false,
+      ),
+      _load(reset: true),
+    ]);
   }
 
   Widget _filter(
@@ -922,6 +1611,7 @@ class _CatalogPageState extends ConsumerState<CatalogPageView> {
     );
     if (chosen != null && mounted && chosen != tag) {
       tag = chosen;
+      _invalidateRandomPick();
       _load(reset: true);
     }
   }
@@ -931,17 +1621,138 @@ class _CatalogPageState extends ConsumerState<CatalogPageView> {
     sort = 'new';
     library = '';
     tag = '';
+    watchFilter = '';
+    _invalidateRandomPick();
     _search('');
+  }
+
+  Future<void> _pickRandom() async {
+    if (_pickingRandom) return;
+    final requestId = ++_randomRequestId;
+    final snapshot = _filterSnapshot;
+    final filter = WatchFilter.fromKey(watchFilter);
+    setState(() => _pickingRandom = true);
+    final repo = ref.read(repoProvider);
+    List<Asset> candidates = const [];
+    bool sampleHasMore = false;
+    Object? failure;
+    try {
+      final data = await repo.api.json('/api/items', {
+        'sort': 'rand',
+        'limit': '60',
+        'count': '0',
+        if (keyword.isNotEmpty) 'q': keyword,
+        if (library.isNotEmpty) 'library': library,
+        if (tag.isNotEmpty) 'tag': tag,
+        if (widget.scope != null) 'scope_name': widget.scope!,
+        if (widget.scopeKind != null) 'scope_kind': widget.scopeKind!,
+      });
+      candidates = _parseAssets(data['items']);
+      sampleHasMore = flag(data['has_more']);
+    } catch (err) {
+      failure = err;
+    }
+    if (!mounted ||
+        requestId != _randomRequestId ||
+        _filterSnapshot != snapshot) {
+      return;
+    }
+    if (candidates.isEmpty && items.isNotEmpty) {
+      candidates = List<Asset>.of(items);
+      failure = null;
+    }
+    Set<int> watched = const {};
+    try {
+      watched = ref.read(watchedIdsProvider).value ?? await repo.watchedIds();
+    } catch (_) {}
+    if (!mounted ||
+        requestId != _randomRequestId ||
+        _filterSnapshot != snapshot) {
+      return;
+    }
+    setState(() => _pickingRandom = false);
+    final merged = <Asset>[...candidates, ...items];
+    final fullPool = buildRandomDeck(merged, watched, filter: filter);
+    if (fullPool.isNotEmpty) {
+      if (fullPool.every((item) => _seenRandomIds.contains(item.id))) {
+        _seenRandomIds.clear();
+      }
+      final deck = buildRandomDeck(
+        fullPool,
+        watched,
+        filter: filter,
+        excludeIds: _seenRandomIds,
+        onlyFresh: true,
+        avoidFirstId: _lastRandomId,
+      );
+      final scopeLabel = switch (filter) {
+        WatchFilter.unwatched => '当前筛选 · 仅未看',
+        WatchFilter.watched => '当前筛选 · 仅已看',
+        WatchFilter.all => '当前筛选 · 优先未看',
+      };
+      final choice = await _showRandomRecommendationSheet(
+        context,
+        deck: deck,
+        allCandidates: fullPool,
+        watchedIds: watched,
+        scopeLabel: scopeLabel,
+        onSeen: (id) {
+          _seenRandomIds.add(id);
+          _lastRandomId = id;
+        },
+        onCycleReset: () => _seenRandomIds.clear(),
+      );
+      if (!mounted || choice == null) return;
+      if (choice.play) {
+        final asset = choice.asset;
+        await context.push(
+          route('/play', {
+            'id': '${asset.followItemId ?? asset.id}',
+            'title': asset.title,
+            if (asset.followItemId != null) ...{
+              'follow': '1',
+              'asset': '${asset.id}',
+            },
+          }),
+        );
+      } else {
+        await context.push('/item/${choice.asset.id}');
+      }
+      return;
+    }
+    final bool hasMorePages = more || sampleHasMore;
+    final emptyMessage =
+        (filter == WatchFilter.unwatched || filter == WatchFilter.watched) &&
+            hasMorePages
+        ? '当前抽样未命中，可继续加载或再试一次'
+        : switch (filter) {
+            WatchFilter.unwatched => '当前筛选下没有未看作品',
+            WatchFilter.watched => '当前筛选下没有已看作品',
+            WatchFilter.all => '当前筛选下没有可挑选的作品',
+          };
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(failure != null ? errorText(failure) : emptyMessage),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final layout = ref.watch(catalogLayoutProvider);
     final watchedIds = ref.watch(watchedIdsProvider).value ?? const <int>{};
+    final visibleItems = switch (WatchFilter.fromKey(watchFilter)) {
+      WatchFilter.unwatched =>
+        items.where((item) => !watchedIds.contains(item.id)).toList(),
+      WatchFilter.watched =>
+        items.where((item) => watchedIds.contains(item.id)).toList(),
+      WatchFilter.all => items,
+    };
     final hasFilters =
         keyword.isNotEmpty ||
         library.isNotEmpty ||
         tag.isNotEmpty ||
+        watchFilter.isNotEmpty ||
         sort != 'new';
     final layoutIcon = switch (layout) {
       CatalogLayout.adaptive => Icons.grid_view_rounded,
@@ -1056,17 +1867,18 @@ class _CatalogPageState extends ConsumerState<CatalogPageView> {
             SingleChildScrollView(
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-              child: Wrap(
-                spacing: 6,
+              child: Row(
                 children: [
-                  for (final option in searchOptions)
-                    ActionChip(
-                      label: Text(option),
-                      onPressed: () {
+                  for (final option in searchOptions) ...[
+                    PeachTagChip(
+                      label: option,
+                      onTap: () {
                         _query.text = option;
                         _search(option);
                       },
                     ),
+                    const SizedBox(width: 6),
+                  ],
                 ],
               ),
             ),
@@ -1103,6 +1915,7 @@ class _CatalogPageState extends ConsumerState<CatalogPageView> {
                       (value) {
                         if (value == library) return;
                         library = value;
+                        _invalidateRandomPick();
                         tags = _facets();
                         _load(reset: true);
                       },
@@ -1114,6 +1927,19 @@ class _CatalogPageState extends ConsumerState<CatalogPageView> {
                   label: '标签 · ${tag.isEmpty ? '全部' : tag}',
                   active: tag.isNotEmpty,
                   onTap: _pickTag,
+                ),
+                const SizedBox(width: 8),
+                _filter(
+                  '观看',
+                  watchFilter,
+                  const {'': '全部', 'unwatched': '仅未看', 'watched': '仅已看'},
+                  (value) {
+                    if (value == watchFilter) return;
+                    setState(() {
+                      watchFilter = value;
+                      _invalidateRandomPick();
+                    });
+                  },
                 ),
               ],
             ),
@@ -1128,14 +1954,37 @@ class _CatalogPageState extends ConsumerState<CatalogPageView> {
                         ? '正在载入…'
                         : error != null && items.isEmpty
                         ? '馆藏加载失败'
+                        : watchFilter.isNotEmpty
+                        ? '符合条件 · ${more ? '已筛出 ' : ''}${visibleItems.length} 条'
                         : '${hasFilters ? '符合条件' : '馆藏'} · ${more ? '已加载 ' : ''}${items.length} 条',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
                 ),
+                TextButton.icon(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
+                  onPressed: _pickingRandom ? null : _pickRandom,
+                  icon: _pickingRandom
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.auto_awesome_rounded, size: 16),
+                  label: const Text('随便看', maxLines: 1, softWrap: false),
+                ),
                 if (hasFilters)
                   TextButton(
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                    ),
                     onPressed: _clearFilters,
-                    child: const Text('清除条件'),
+                    child: const Text('清除条件', maxLines: 1, softWrap: false),
                   ),
               ],
             ),
@@ -1169,17 +2018,19 @@ class _CatalogPageState extends ConsumerState<CatalogPageView> {
                         ),
                         delegate: SliverChildBuilderDelegate(
                           (_, index) => AssetCard(
-                            items[index],
+                            visibleItems[index],
                             poster: layout == CatalogLayout.poster,
-                            watched: watchedIds.contains(items[index].id),
+                            watched: watchedIds.contains(
+                              visibleItems[index].id,
+                            ),
                           ),
-                          childCount: items.length,
+                          childCount: visibleItems.length,
                         ),
                       ),
                     ),
                   ),
                   SliverToBoxAdapter(
-                    child: switch ((busy, error, items.isEmpty, more)) {
+                    child: switch ((busy, error, visibleItems.isEmpty, more)) {
                       (true, _, _, _) => const Padding(
                         padding: EdgeInsets.all(24),
                         child: Center(
@@ -1194,9 +2045,41 @@ class _CatalogPageState extends ConsumerState<CatalogPageView> {
                         failure,
                         () => items.isEmpty ? _refreshCatalog() : _load(),
                       ),
-                      (_, _, true, _) => PeachEmptyState(
-                        icon: Icons.movie_filter_outlined,
-                        title: '没有找到符合条件的作品',
+                      (_, _, true, true) => PeachEmptyState(
+                        icon: watchFilter == 'watched'
+                            ? Icons.check_circle_outline_rounded
+                            : Icons.visibility_off_outlined,
+                        title: watchFilter == 'watched'
+                            ? '已加载作品中暂无已看条目'
+                            : '已加载作品中暂无未看条目',
+                        subtitle: '可以继续加载更多馆藏，或清除筛选条件',
+                        action: Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          alignment: WrapAlignment.center,
+                          children: [
+                            FilledButton.tonal(
+                              onPressed: _load,
+                              child: const Text('继续加载'),
+                            ),
+                            OutlinedButton(
+                              onPressed: _clearFilters,
+                              child: const Text('清除筛选'),
+                            ),
+                          ],
+                        ),
+                      ),
+                      (_, _, true, false) => PeachEmptyState(
+                        icon: watchFilter == 'watched'
+                            ? Icons.check_circle_outline_rounded
+                            : watchFilter == 'unwatched'
+                            ? Icons.visibility_off_outlined
+                            : Icons.movie_filter_outlined,
+                        title: watchFilter == 'watched'
+                            ? '没有已看作品'
+                            : watchFilter == 'unwatched'
+                            ? '当前筛选下的作品都已看过'
+                            : '没有找到符合条件的作品',
                         subtitle: hasFilters ? '试试调整搜索词或清除筛选条件' : null,
                         action: hasFilters
                             ? OutlinedButton(
@@ -1205,7 +2088,7 @@ class _CatalogPageState extends ConsumerState<CatalogPageView> {
                               )
                             : null,
                       ),
-                      (_, _, _, true) => Padding(
+                      (_, _, false, true) => Padding(
                         padding: const EdgeInsets.only(bottom: 24),
                         child: Center(
                           child: TextButton(
@@ -1495,7 +2378,7 @@ class _ItemPageState extends ConsumerState<ItemPage> {
                         '${(item.duration! / 60).round()} 分钟',
                         icon: Icons.schedule_rounded,
                       ),
-                    if (item.width != null && item.height != null)
+                    if ((item.width ?? 0) > 0 && (item.height ?? 0) > 0)
                       PeachMetaChip('${item.width} × ${item.height}'),
                     if (item.studio?.isNotEmpty == true)
                       PeachMetaChip(
@@ -1649,17 +2532,16 @@ class _ItemPageState extends ConsumerState<ItemPage> {
                   ),
                 ],
                 if (detail.tags.isNotEmpty) ...[
-                  const SizedBox(height: 24),
+                  const SizedBox(height: 20),
                   const PeachSectionHeader(title: '标签'),
-                  const SizedBox(height: 10),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
+                  const SizedBox(height: 8),
+                  PeachTagWrap(
+                    key: ValueKey('item-tags-$id'),
+                    items: [
                       for (final tag in detail.tags)
-                        ActionChip(
-                          label: Text(tag),
-                          onPressed: () =>
+                        PeachTagItem(
+                          tag,
+                          onTap: () =>
                               context.push(route('/catalog', {'tag': tag})),
                         ),
                     ],
@@ -1703,6 +2585,7 @@ class _ItemPageState extends ConsumerState<ItemPage> {
                     ),
                   ),
                 ],
+                _ItemRelatedSection(id: id, revision: _siblingsRevision),
               ],
             ),
           );
@@ -1835,4 +2718,102 @@ class _ItemSiblingsSectionState extends ConsumerState<_ItemSiblingsSection> {
       );
     },
   );
+}
+
+class _ItemRelatedSection extends ConsumerStatefulWidget {
+  const _ItemRelatedSection({required this.id, required this.revision});
+  final int id;
+  final int revision;
+
+  @override
+  ConsumerState<_ItemRelatedSection> createState() =>
+      _ItemRelatedSectionState();
+}
+
+class _ItemRelatedSectionState extends ConsumerState<_ItemRelatedSection> {
+  late Future<List<Asset>> _future;
+
+  @override
+  void initState() {
+    super.initState();
+    _future = _load();
+  }
+
+  @override
+  void didUpdateWidget(covariant _ItemRelatedSection oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.id != widget.id || oldWidget.revision != widget.revision) {
+      _future = _load();
+    }
+  }
+
+  Future<List<Asset>> _load() async {
+    try {
+      final data = await ref.read(repoProvider).api.json('/api/related', {
+        'id': '${widget.id}',
+        'limit': '12',
+      });
+      final list = <Asset>[];
+      final seen = <int>{widget.id};
+      for (final row in objects(data['items'])) {
+        if (row['id'] is! int) continue;
+        try {
+          final asset = Asset.fromJson(row);
+          if (seen.add(asset.id)) list.add(asset);
+        } catch (_) {
+          // Skip malformed entries silently.
+        }
+      }
+      return list;
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final watchedIds = ref.watch(watchedIdsProvider).value ?? const <int>{};
+    return FutureBuilder<List<Asset>>(
+      future: _future,
+      builder: (context, snapshot) {
+        final related = snapshot.data ?? const <Asset>[];
+        if (related.isEmpty) return const SizedBox.shrink();
+        final type = Theme.of(context).textTheme;
+        final scaler = MediaQuery.textScalerOf(context);
+        const cardWidth = 176.0;
+        final titleLine = scaler.scale(type.bodyMedium?.fontSize ?? 14) * 1.35;
+        final metaLine = scaler.scale(type.bodySmall?.fontSize ?? 12) * 1.35;
+        final stripHeight = (cardWidth / 1.5 + titleLine * 2 + metaLine + 20)
+            .ceilToDouble();
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const SizedBox(height: 24),
+            const PeachSectionHeader(title: '相关作品'),
+            const SizedBox(height: 10),
+            SizedBox(
+              height: stripHeight,
+              child: ListView.separated(
+                scrollDirection: Axis.horizontal,
+                clipBehavior: Clip.none,
+                itemCount: related.length,
+                separatorBuilder: (_, _) => const SizedBox(width: 12),
+                itemBuilder: (context, index) {
+                  final item = related[index];
+                  return SizedBox(
+                    width: cardWidth,
+                    child: AssetCard(
+                      item,
+                      watched: watchedIds.contains(item.id),
+                      onTap: () => context.push('/item/${item.id}'),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
 }

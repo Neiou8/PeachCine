@@ -5,7 +5,9 @@ import 'package:go_router/go_router.dart';
 import 'package:local_auth/local_auth.dart';
 
 import '../core/server.dart';
+import '../data/models.dart';
 import '../data/repository.dart';
+import '../platform/player.dart';
 import '../theme/peach_theme.dart';
 import 'common.dart';
 
@@ -91,7 +93,7 @@ class _SetupState extends ConsumerState<SetupPage> {
                     const PeachBrandMark(size: 76),
                     const SizedBox(height: 16),
                     Text(
-                      widget.first ? '欢迎使用桃匣' : 'Peach 服务器配置',
+                      widget.first ? '欢迎使用 PeachCine' : 'Peach 服务器配置',
                       style: Theme.of(context).textTheme.headlineSmall,
                     ),
                     const SizedBox(height: 6),
@@ -234,7 +236,116 @@ class SettingsPage extends ConsumerStatefulWidget {
 }
 
 class _SettingsPageState extends ConsumerState<SettingsPage> {
+  static const _appVersion = '0.7.0';
+  static const _buildNumber = '10';
+  static const _repoUrl = 'https://github.com/Neiou8/PeachCine';
+  static const _issuesUrl = 'https://github.com/Neiou8/PeachCine/issues';
+  static const _settingKeys = [
+    'seek_step',
+    'codec',
+    'background',
+    'lock',
+    'secure',
+    'theme',
+    'peach_sync',
+    'last_sync_at',
+  ];
+
   bool syncing = false;
+  final Set<String> _busyKeys = {};
+  Map<String, String?>? _settings;
+  int _cacheBytes = 0;
+  Object? _loadError;
+  bool _loading = true;
+  int _loadGeneration = 0;
+  ServerVersionInfo? _serverVersion;
+  bool _loadingServerVersion = false;
+  Object? _serverVersionError;
+  int _serverVersionGen = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _reload(showSpinner: true);
+    _loadServerVersion();
+  }
+
+  Future<void> _loadServerVersion() async {
+    final gen = ++_serverVersionGen;
+    if (mounted) {
+      setState(() {
+        _loadingServerVersion = true;
+        _serverVersionError = null;
+      });
+    }
+    try {
+      final info = await ref.read(repoProvider).fetchServerVersion();
+      if (!mounted || gen != _serverVersionGen) return;
+      setState(() {
+        _serverVersion = info;
+        _serverVersionError = null;
+        _loadingServerVersion = false;
+      });
+    } catch (error) {
+      if (!mounted || gen != _serverVersionGen) return;
+      setState(() {
+        _serverVersionError = error;
+        _loadingServerVersion = false;
+      });
+    }
+  }
+
+  Future<void> _reload({bool showSpinner = false}) async {
+    final gen = ++_loadGeneration;
+    if (showSpinner && mounted) {
+      setState(() {
+        _loading = true;
+        _loadError = null;
+      });
+    }
+    try {
+      final db = ref.read(dbProvider);
+      final repo = ref.read(repoProvider);
+      final values = <String, String?>{
+        for (final key in _settingKeys) key: await db.setting(key),
+      };
+      final cacheBytes = await repo.totalCacheBytes(
+        decodedImageBytes: PaintingBinding.instance.imageCache.currentSizeBytes,
+      );
+      if (!mounted || gen != _loadGeneration) return;
+      setState(() {
+        _settings = values;
+        _cacheBytes = cacheBytes;
+        _loadError = null;
+        _loading = false;
+      });
+    } catch (error) {
+      if (!mounted || gen != _loadGeneration) return;
+      setState(() {
+        if (_settings == null) _loadError = error;
+        _loading = false;
+      });
+    }
+  }
+
+  Future<void> _openExternalUrl(String url) async {
+    var opened = false;
+    try {
+      opened = await systemChannel.invokeMethod<bool>('openUrl', url) == true;
+    } catch (_) {
+      opened = false;
+    }
+    if (opened || !mounted) return;
+    var copied = false;
+    try {
+      await Clipboard.setData(ClipboardData(text: url));
+      copied = true;
+    } catch (_) {}
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(copied ? '无法打开浏览器，已复制链接' : '无法打开浏览器，请手动访问项目主页')),
+    );
+  }
 
   String _formatSyncTime(String? raw) {
     final ms = int.tryParse(raw ?? '');
@@ -249,417 +360,499 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   Widget build(BuildContext context) {
     final db = ref.watch(dbProvider);
     final themeMode = ref.watch(themeModeProvider);
-    final t = context.peach;
-    return Scaffold(
-      appBar: AppBar(title: const Text('设置')),
-      body: LoadPane(
-        load: () async {
-          final repo = ref.read(repoProvider);
-          final values = <String, String?>{
-            for (final key in [
-              'decoder',
-              'codec',
-              'background',
-              'lock',
-              'secure',
-              'theme',
-              'peach_sync',
-              'last_sync_at',
-            ])
-              key: await db.setting(key),
-          };
-          final cacheBytes = await repo.totalCacheBytes(
-            decodedImageBytes:
-                PaintingBinding.instance.imageCache.currentSizeBytes,
-          );
-          return (settings: values, cacheBytes: cacheBytes);
-        },
-        builder: (loaded, reload) {
-          final settings = loaded.settings;
-          final cacheBytes = loaded.cacheBytes;
-          Future<void> set(String name, String value) async {
-            await db.setSetting(name, value);
-            if (context.mounted) await reload();
+    final loadedSettings = _settings;
+
+    Widget body;
+    if (_loading && loadedSettings == null) {
+      body = const Center(
+        child: SizedBox(
+          width: 24,
+          height: 24,
+          child: CircularProgressIndicator(strokeWidth: 2.5),
+        ),
+      );
+    } else if (_loadError != null && loadedSettings == null) {
+      body = FailurePanel(_loadError!, () => _reload(showSpinner: true));
+    } else {
+      final settings = loadedSettings ?? const <String, String?>{};
+      final cacheBytes = _cacheBytes;
+      Future<void> set(String name, String value) async {
+        _loadGeneration++;
+        setState(() {
+          _busyKeys.add(name);
+          _settings = {...?_settings, name: value};
+        });
+        try {
+          await db.setSetting(name, value);
+        } finally {
+          if (mounted) {
+            setState(() => _busyKeys.remove(name));
+            await _reload();
           }
+        }
+      }
 
-          final decoder = settings['decoder'] ?? 'auto';
+      final seekStep = parseSeekStepSeconds(settings['seek_step']);
 
-          return Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 640),
-              child: ListView(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
+      body = Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 640),
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
+            children: [
+              _SettingsGroup(
+                title: '外观与主题',
                 children: [
-                  _SettingsGroup(
-                    title: '外观与主题',
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.all(14),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                Text(
-                                  '主题模式',
-                                  style: Theme.of(context).textTheme.bodyLarge
-                                      ?.copyWith(fontWeight: FontWeight.w500),
-                                ),
-                                Text(
-                                  themeModeLabel(themeMode),
-                                  style: Theme.of(context).textTheme.bodySmall,
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 12),
-                            SizedBox(
-                              width: double.infinity,
-                              child: SegmentedButton<ThemeMode>(
-                                showSelectedIcon: false,
-                                segments: const [
-                                  ButtonSegment(
-                                    value: ThemeMode.system,
-                                    icon: Icon(
-                                      Icons.brightness_auto_rounded,
-                                      size: 17,
-                                    ),
-                                    label: Text(
-                                      '系统',
-                                      maxLines: 1,
-                                      softWrap: false,
-                                    ),
-                                  ),
-                                  ButtonSegment(
-                                    value: ThemeMode.light,
-                                    icon: Icon(
-                                      Icons.light_mode_rounded,
-                                      size: 17,
-                                    ),
-                                    label: Text(
-                                      '浅色',
-                                      maxLines: 1,
-                                      softWrap: false,
-                                    ),
-                                  ),
-                                  ButtonSegment(
-                                    value: ThemeMode.dark,
-                                    icon: Icon(
-                                      Icons.dark_mode_rounded,
-                                      size: 17,
-                                    ),
-                                    label: Text(
-                                      '深色',
-                                      maxLines: 1,
-                                      softWrap: false,
-                                    ),
-                                  ),
-                                ],
-                                selected: {themeMode},
-                                onSelectionChanged: (selection) async {
-                                  final next = selection.single;
-                                  ref.read(themeModeProvider.notifier).state =
-                                      next;
-                                  await db.setSetting(
-                                    'theme',
-                                    encodeThemeMode(next),
-                                  );
-                                },
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 18),
-                  _SettingsGroup(
-                    title: '连接与播放',
-                    children: [
-                      ListTile(
-                        leading: const Icon(Icons.dns_outlined),
-                        title: const Text('服务器与 Token'),
-                        subtitle: Text(
-                          ref.watch(repoProvider).api.server.display,
-                        ),
-                        trailing: const Icon(Icons.chevron_right_rounded),
-                        onTap: () => context.push('/server'),
-                      ),
-                      const Divider(indent: 52),
-                      Padding(
-                        padding: const EdgeInsets.all(14),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
+                  Padding(
+                    padding: const EdgeInsets.all(14),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
                             Text(
-                              '视频解码方式',
+                              '主题模式',
                               style: Theme.of(context).textTheme.bodyLarge
                                   ?.copyWith(fontWeight: FontWeight.w500),
                             ),
-                            const SizedBox(height: 10),
-                            SizedBox(
-                              width: double.infinity,
-                              child: SegmentedButton<String>(
-                                showSelectedIcon: false,
-                                segments: const [
-                                  ButtonSegment(
-                                    value: 'auto',
-                                    label: Text('自动'),
-                                  ),
-                                  ButtonSegment(
-                                    value: 'hardware',
-                                    label: Text('硬解优先'),
-                                  ),
-                                  ButtonSegment(
-                                    value: 'software',
-                                    label: Text('软解'),
-                                  ),
-                                ],
-                                selected: {decoder},
-                                onSelectionChanged: (selection) =>
-                                    set('decoder', selection.single),
-                              ),
+                            Text(
+                              themeModeLabel(themeMode),
+                              style: Theme.of(context).textTheme.bodySmall,
                             ),
-                            const SizedBox(height: 8),
-                            Text(switch (decoder) {
-                              'software' => '仅使用设备提供的视频软件解码器',
-                              'hardware' => '硬解优先，初始化失败时尝试其他解码器',
-                              _ => '硬解优先，播放中解码失败时自动尝试一次软解',
-                            }, style: Theme.of(context).textTheme.bodySmall),
                           ],
                         ),
-                      ),
-                      const Divider(indent: 16),
-                      SwitchListTile(
-                        secondary: const Icon(Icons.developer_board_outlined),
-                        title: const Text('显示解码器信息'),
-                        value: settings['codec'] == 'true',
-                        onChanged: (value) => set('codec', '$value'),
-                      ),
-                      const Divider(indent: 52),
-                      SwitchListTile(
-                        secondary: const Icon(Icons.headphones_outlined),
-                        title: const Text('后台播放'),
-                        subtitle: const Text('切到后台或锁屏时保持音频继续播放'),
-                        value: settings['background'] == 'true',
-                        onChanged: (value) => set('background', '$value'),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 18),
-                  _SettingsGroup(
-                    title: '隐私与安全',
-                    children: [
-                      SwitchListTile(
-                        secondary: const Icon(Icons.fingerprint_rounded),
-                        title: const Text('应用锁'),
-                        subtitle: const Text('启动及从后台返回时验证指纹或系统密码'),
-                        value: settings['lock'] == 'true',
-                        onChanged: (value) async {
-                          try {
-                            final ok = await LocalAuthentication().authenticate(
-                              localizedReason: '验证身份以更改应用锁设置',
-                            );
-                            if (ok && context.mounted) {
-                              await db.setSetting('lock', '$value');
-                              if (!context.mounted) return;
-                              ref.read(appLockEnabledProvider.notifier).state =
-                                  value;
-                              await reload();
-                            }
-                          } catch (_) {
-                            if (context.mounted) {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                const SnackBar(content: Text('请先配置系统锁屏密码或指纹')),
-                              );
-                            }
-                          }
-                        },
-                      ),
-                      const Divider(indent: 52),
-                      SwitchListTile(
-                        secondary: const Icon(
-                          Icons.screenshot_monitor_outlined,
-                        ),
-                        title: const Text('禁止截屏'),
-                        subtitle: const Text('防止系统截屏与多任务预览泄露画面'),
-                        value: settings['secure'] == 'true',
-                        onChanged: (value) async {
-                          await systemChannel.invokeMethod<void>(
-                            'secure',
-                            value,
-                          );
-                          await set('secure', '$value');
-                        },
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 18),
-                  _SettingsGroup(
-                    title: 'Peach 同步与列表',
-                    children: [
-                      SwitchListTile(
-                        secondary: const Icon(Icons.sync_rounded),
-                        title: const Text('同步观影记录到 Peach'),
-                        subtitle: const Text(
-                          '双向同步续播进度、历史、已看、稍后再看与想要；只读或离线时自动保留在本机',
-                        ),
-                        value: settings['peach_sync'] == 'true',
-                        onChanged: (value) async {
-                          await ref.read(repoProvider).setSyncEnabled(value);
-                          if (context.mounted) await reload();
-                        },
-                      ),
-                      const Divider(indent: 52),
-                      ListTile(
-                        leading: syncing
-                            ? const SizedBox(
-                                width: 22,
-                                height: 22,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2.2,
+                        const SizedBox(height: 12),
+                        SizedBox(
+                          width: double.infinity,
+                          child: SegmentedButton<ThemeMode>(
+                            showSelectedIcon: false,
+                            segments: const [
+                              ButtonSegment(
+                                value: ThemeMode.system,
+                                icon: Icon(
+                                  Icons.brightness_auto_rounded,
+                                  size: 17,
                                 ),
-                              )
-                            : const Icon(Icons.cloud_sync_outlined),
-                        title: const Text('立即双向同步'),
-                        subtitle: Text(
-                          _formatSyncTime(settings['last_sync_at']),
-                        ),
-                        enabled: !syncing && settings['peach_sync'] == 'true',
-                        trailing: const Icon(Icons.chevron_right_rounded),
-                        onTap: () async {
-                          final repo = ref.read(repoProvider);
-                          final watchedVersion = ref.read(
-                            watchedVersionProvider.notifier,
-                          );
-                          final savedVersion = ref.read(
-                            savedVersionProvider.notifier,
-                          );
-                          setState(() => syncing = true);
-                          try {
-                            final report = await repo.syncWithPeach();
-                            watchedVersion.state++;
-                            savedVersion.state++;
-                            if (mounted) await reload();
-                            if (context.mounted) {
-                              final message = report.readOnly
-                                  ? 'Peach 当前为只读模式：已拉取 ${report.pulledTotal} 项，本机修改保留在本机'
-                                  : report.failedWrites > 0
-                                  ? '同步部分完成：拉取 ${report.pulledTotal} 项，上传 ${report.pushedTotal} 项，${report.failedWrites} 项待重试'
-                                  : (report.pulledTotal == 0 &&
-                                        report.pushedTotal == 0)
-                                  ? '已与 Peach 同步，暂无新变更'
-                                  : '同步完成：拉取 ${report.pulledTotal} 项，上传 ${report.pushedTotal} 项';
-                              ScaffoldMessenger.of(
-                                context,
-                              ).showSnackBar(SnackBar(content: Text(message)));
-                            }
-                          } catch (error) {
-                            if (context.mounted) {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(content: Text(errorText(error))),
-                              );
-                            }
-                          } finally {
-                            if (mounted) setState(() => syncing = false);
-                          }
-                        },
-                      ),
-                      const Divider(indent: 52),
-                      ListTile(
-                        leading: const Icon(Icons.bookmark_outline_rounded),
-                        title: const Text('稍后再看'),
-                        trailing: const Icon(Icons.chevron_right_rounded),
-                        onTap: () => context.push('/saved/later'),
-                      ),
-                      const Divider(indent: 52),
-                      ListTile(
-                        leading: const Icon(Icons.favorite_outline_rounded),
-                        title: const Text('想要'),
-                        trailing: const Icon(Icons.chevron_right_rounded),
-                        onTap: () => context.push('/saved/want'),
-                      ),
-                      const Divider(indent: 52),
-                      ListTile(
-                        leading: const Icon(Icons.cleaning_services_outlined),
-                        title: const Text('清除图片和数据缓存'),
-                        subtitle: const Text('保留播放进度、收藏列表与服务器设置'),
-                        trailing: PeachMetaChip(
-                          formatByteSize(cacheBytes),
-                          highlighted: cacheBytes > 0,
-                        ),
-                        onTap: () async {
-                          final repo = ref.read(repoProvider);
-                          final before = await repo.totalCacheBytes(
-                            decodedImageBytes: PaintingBinding
-                                .instance
-                                .imageCache
-                                .currentSizeBytes,
-                          );
-                          await repo.clearAllCaches();
-                          if (!context.mounted) return;
-                          ref.read(imageEpochProvider.notifier).state++;
-                          PaintingBinding.instance.imageCache.clear();
-                          PaintingBinding.instance.imageCache.clearLiveImages();
-                          if (context.mounted) {
-                            await reload();
-                          }
-                          if (context.mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: Text(
-                                  before > 0
-                                      ? '已清除缓存，清理前约 ${formatByteSize(before)}'
-                                      : '当前没有可清除的缓存',
-                                ),
+                                label: Text('系统', maxLines: 1, softWrap: false),
                               ),
-                            );
-                          }
-                        },
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 20),
-                  DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: t.surfaceElevated,
-                      borderRadius: BorderRadius.circular(PeachTheme.radiusLg),
-                      border: Border.all(color: t.border),
-                    ),
-                    child: Padding(
-                      padding: const EdgeInsets.all(16),
-                      child: Row(
-                        children: [
-                          const PeachBrandMark(size: 46, elevated: false),
-                          const SizedBox(width: 14),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  '桃匣 0.6.0',
-                                  style: Theme.of(
-                                    context,
-                                  ).textTheme.titleMedium,
-                                ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  'PeachCine · app.peachcine.android',
-                                  style: Theme.of(context).textTheme.bodySmall,
-                                ),
-                              ],
-                            ),
+                              ButtonSegment(
+                                value: ThemeMode.light,
+                                icon: Icon(Icons.light_mode_rounded, size: 17),
+                                label: Text('浅色', maxLines: 1, softWrap: false),
+                              ),
+                              ButtonSegment(
+                                value: ThemeMode.dark,
+                                icon: Icon(Icons.dark_mode_rounded, size: 17),
+                                label: Text('深色', maxLines: 1, softWrap: false),
+                              ),
+                            ],
+                            selected: {themeMode},
+                            onSelectionChanged: (selection) async {
+                              final next = selection.single;
+                              ref.read(themeModeProvider.notifier).state = next;
+                              await db.setSetting(
+                                'theme',
+                                encodeThemeMode(next),
+                              );
+                            },
                           ),
-                        ],
-                      ),
+                        ),
+                      ],
                     ),
                   ),
                 ],
               ),
-            ),
-          );
-        },
-      ),
+              const SizedBox(height: 18),
+              _SettingsGroup(
+                title: '连接与播放',
+                children: [
+                  ListTile(
+                    leading: const Icon(Icons.dns_outlined),
+                    title: const Text('服务器与 Token'),
+                    subtitle: Text(ref.watch(repoProvider).api.server.display),
+                    trailing: const Icon(Icons.chevron_right_rounded),
+                    onTap: () => context.push('/server'),
+                  ),
+                  const Divider(indent: 52),
+                  ListTile(
+                    leading: const Icon(Icons.system_update_alt_rounded),
+                    title: const Text('Peach 服务器版本'),
+                    subtitle: Text(
+                      _loadingServerVersion && _serverVersion == null
+                          ? '正在读取服务端版本与更新状态…'
+                          : _serverVersion != null &&
+                                _serverVersionError != null
+                          ? '当前 v${_serverVersion!.currentVersion} · 刷新更新状态失败，点击重试'
+                          : _serverVersion != null
+                          ? switch (_serverVersion!.updateState) {
+                              'available' when _serverVersion!.hasUpdate =>
+                                '当前 v${_serverVersion!.currentVersion} · 发现新版本 v${_serverVersion!.latestVersion}',
+                              'pending'
+                                  when _serverVersion!.latestVersion != null =>
+                                '当前 v${_serverVersion!.currentVersion} · 新版本 v${_serverVersion!.latestVersion} 构建中',
+                              'current' =>
+                                '当前 v${_serverVersion!.currentVersion} · 已是最新版本',
+                              'ahead' =>
+                                '当前 v${_serverVersion!.currentVersion} · 领先正式版',
+                              _ =>
+                                '当前 v${_serverVersion!.currentVersion} · 服务端暂未检出更新状态（点此刷新）',
+                            }
+                          : _serverVersionError != null
+                          ? '暂时无法获取服务器版本，点击重试'
+                          : '点击检查服务器版本',
+                    ),
+                    trailing: _loadingServerVersion
+                        ? const SizedBox(
+                            width: 20,
+                            height: 20,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : _serverVersionError != null
+                        ? const Icon(Icons.refresh_rounded, size: 20)
+                        : _serverVersion != null
+                        ? _serverVersion!.hasUpdate
+                              ? const PeachMetaChip('有更新', highlighted: true)
+                              : _serverVersion!.updateState == 'current'
+                              ? const PeachMetaChip('最新', positive: true)
+                              : PeachMetaChip(
+                                  'v${_serverVersion!.currentVersion}',
+                                )
+                        : const Icon(Icons.refresh_rounded, size: 20),
+                    onTap: _loadingServerVersion ? null : _loadServerVersion,
+                  ),
+                  const Divider(indent: 16),
+                  Padding(
+                    padding: const EdgeInsets.all(14),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Text(
+                              '快进 / 快退步长',
+                              style: Theme.of(context).textTheme.bodyLarge
+                                  ?.copyWith(fontWeight: FontWeight.w500),
+                            ),
+                            Text(
+                              '$seekStep 秒',
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        SizedBox(
+                          width: double.infinity,
+                          child: SegmentedButton<int>(
+                            showSelectedIcon: false,
+                            segments: [
+                              for (final step in seekStepOptions)
+                                ButtonSegment(
+                                  value: step,
+                                  label: Text(
+                                    '${step}s',
+                                    maxLines: 1,
+                                    softWrap: false,
+                                  ),
+                                ),
+                            ],
+                            selected: {seekStep},
+                            onSelectionChanged: (selection) =>
+                                set('seek_step', '${selection.single}'),
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          '双击画面左右两侧或点击快进/快退按钮时的跳转时长',
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                      ],
+                    ),
+                  ),
+                  const Divider(indent: 16),
+                  SwitchListTile(
+                    secondary: const Icon(Icons.developer_board_outlined),
+                    title: const Text('显示解码器信息'),
+                    value: settings['codec'] == 'true',
+                    onChanged: (value) => set('codec', '$value'),
+                  ),
+                  const Divider(indent: 52),
+                  SwitchListTile(
+                    secondary: const Icon(Icons.headphones_outlined),
+                    title: const Text('后台播放'),
+                    subtitle: const Text('切到后台或锁屏时保持音频继续播放'),
+                    value: settings['background'] == 'true',
+                    onChanged: (value) => set('background', '$value'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 18),
+              _SettingsGroup(
+                title: '隐私与安全',
+                children: [
+                  SwitchListTile(
+                    secondary: const Icon(Icons.fingerprint_rounded),
+                    title: const Text('应用锁'),
+                    subtitle: const Text('启动及从后台返回时验证指纹或系统密码'),
+                    value: settings['lock'] == 'true',
+                    onChanged: _busyKeys.contains('lock')
+                        ? null
+                        : (value) async {
+                            _loadGeneration++;
+                            setState(() => _busyKeys.add('lock'));
+                            try {
+                              final ok = await LocalAuthentication()
+                                  .authenticate(
+                                    localizedReason: '验证身份以更改应用锁设置',
+                                  );
+                              if (ok && context.mounted) {
+                                _loadGeneration++;
+                                setState(() {
+                                  _settings = {...?_settings, 'lock': '$value'};
+                                });
+                                await db.setSetting('lock', '$value');
+                                if (!context.mounted) return;
+                                ref
+                                        .read(appLockEnabledProvider.notifier)
+                                        .state =
+                                    value;
+                              }
+                            } catch (_) {
+                              if (context.mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text('请先配置系统锁屏密码或指纹'),
+                                  ),
+                                );
+                              }
+                            } finally {
+                              if (mounted) {
+                                setState(() => _busyKeys.remove('lock'));
+                                await _reload();
+                              }
+                            }
+                          },
+                  ),
+                  const Divider(indent: 52),
+                  SwitchListTile(
+                    secondary: const Icon(Icons.screenshot_monitor_outlined),
+                    title: const Text('禁止截屏'),
+                    subtitle: const Text('防止系统截屏与多任务预览泄露画面'),
+                    value: settings['secure'] == 'true',
+                    onChanged: _busyKeys.contains('secure')
+                        ? null
+                        : (value) async {
+                            _loadGeneration++;
+                            setState(() {
+                              _busyKeys.add('secure');
+                              _settings = {...?_settings, 'secure': '$value'};
+                            });
+                            try {
+                              await systemChannel.invokeMethod<void>(
+                                'secure',
+                                value,
+                              );
+                              await db.setSetting('secure', '$value');
+                            } finally {
+                              if (mounted) {
+                                setState(() => _busyKeys.remove('secure'));
+                                await _reload();
+                              }
+                            }
+                          },
+                  ),
+                ],
+              ),
+              const SizedBox(height: 18),
+              _SettingsGroup(
+                title: 'Peach 同步与列表',
+                children: [
+                  SwitchListTile(
+                    secondary: const Icon(Icons.sync_rounded),
+                    title: const Text('同步观影记录到 Peach'),
+                    subtitle: const Text(
+                      '双向同步续播进度、历史、已看、高潮次数、稍后再看与想要；首页与媒体库下拉时也会静默同步',
+                    ),
+                    value: settings['peach_sync'] == 'true',
+                    onChanged: _busyKeys.contains('peach_sync')
+                        ? null
+                        : (value) async {
+                            _loadGeneration++;
+                            setState(() {
+                              _busyKeys.add('peach_sync');
+                              _settings = {
+                                ...?_settings,
+                                'peach_sync': '$value',
+                              };
+                            });
+                            try {
+                              await ref
+                                  .read(repoProvider)
+                                  .setSyncEnabled(value);
+                            } finally {
+                              if (mounted) {
+                                setState(() => _busyKeys.remove('peach_sync'));
+                                await _reload();
+                              }
+                            }
+                          },
+                  ),
+                  const Divider(indent: 52),
+                  ListTile(
+                    leading: syncing
+                        ? const SizedBox(
+                            width: 22,
+                            height: 22,
+                            child: CircularProgressIndicator(strokeWidth: 2.2),
+                          )
+                        : const Icon(Icons.cloud_sync_outlined),
+                    title: const Text('立即双向同步'),
+                    subtitle: Text(_formatSyncTime(settings['last_sync_at'])),
+                    enabled: !syncing && settings['peach_sync'] == 'true',
+                    trailing: const Icon(Icons.chevron_right_rounded),
+                    onTap: () async {
+                      final repo = ref.read(repoProvider);
+                      final watchedVersion = ref.read(
+                        watchedVersionProvider.notifier,
+                      );
+                      final savedVersion = ref.read(
+                        savedVersionProvider.notifier,
+                      );
+                      setState(() => syncing = true);
+                      try {
+                        final report = await repo.syncWithPeach();
+                        watchedVersion.state++;
+                        savedVersion.state++;
+                        if (mounted) await _reload();
+                        if (context.mounted) {
+                          final message = report.readOnly
+                              ? 'Peach 当前为只读模式：已拉取 ${report.pulledTotal} 项，本机修改保留在本机'
+                              : report.failedWrites > 0
+                              ? '同步部分完成：拉取 ${report.pulledTotal} 项，上传 ${report.pushedTotal} 项，${report.failedWrites} 项待重试'
+                              : (report.pulledTotal == 0 &&
+                                    report.pushedTotal == 0)
+                              ? '已与 Peach 同步，暂无新变更'
+                              : '同步完成：拉取 ${report.pulledTotal} 项，上传 ${report.pushedTotal} 项';
+                          ScaffoldMessenger.of(
+                            context,
+                          ).showSnackBar(SnackBar(content: Text(message)));
+                        }
+                      } catch (error) {
+                        if (context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text(errorText(error))),
+                          );
+                        }
+                      } finally {
+                        if (mounted) setState(() => syncing = false);
+                      }
+                    },
+                  ),
+                  const Divider(indent: 52),
+                  ListTile(
+                    leading: const Icon(Icons.bookmark_outline_rounded),
+                    title: const Text('稍后再看'),
+                    trailing: const Icon(Icons.chevron_right_rounded),
+                    onTap: () => context.push('/saved/later'),
+                  ),
+                  const Divider(indent: 52),
+                  ListTile(
+                    leading: const Icon(Icons.favorite_outline_rounded),
+                    title: const Text('想要'),
+                    trailing: const Icon(Icons.chevron_right_rounded),
+                    onTap: () => context.push('/saved/want'),
+                  ),
+                  const Divider(indent: 52),
+                  ListTile(
+                    leading: const Icon(Icons.cleaning_services_outlined),
+                    title: const Text('清除图片和数据缓存'),
+                    subtitle: const Text('保留播放进度、收藏列表与服务器设置'),
+                    trailing: PeachMetaChip(
+                      formatByteSize(cacheBytes),
+                      highlighted: cacheBytes > 0,
+                    ),
+                    onTap: () async {
+                      final repo = ref.read(repoProvider);
+                      final before = await repo.totalCacheBytes(
+                        decodedImageBytes: PaintingBinding
+                            .instance
+                            .imageCache
+                            .currentSizeBytes,
+                      );
+                      await repo.clearAllCaches();
+                      if (!context.mounted) return;
+                      ref.read(imageEpochProvider.notifier).state++;
+                      PaintingBinding.instance.imageCache.clear();
+                      PaintingBinding.instance.imageCache.clearLiveImages();
+                      if (mounted) await _reload();
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text(
+                              before > 0
+                                  ? '已清除缓存，清理前约 ${formatByteSize(before)}'
+                                  : '当前没有可清除的缓存',
+                            ),
+                          ),
+                        );
+                      }
+                    },
+                  ),
+                ],
+              ),
+              const SizedBox(height: 18),
+              _SettingsGroup(
+                title: '关于',
+                children: [
+                  ListTile(
+                    leading: const PeachBrandMark(size: 40, elevated: false),
+                    title: const Text('PeachCine'),
+                    subtitle: const Text(
+                      '版本 $_appVersion ($_buildNumber) · app.peachcine.android',
+                    ),
+                    trailing: const PeachMetaChip(
+                      'v$_appVersion',
+                      highlighted: true,
+                    ),
+                    onTap: () async {
+                      await Clipboard.setData(
+                        const ClipboardData(
+                          text: 'PeachCine $_appVersion ($_buildNumber)',
+                        ),
+                      );
+                      if (!context.mounted) return;
+                      ScaffoldMessenger.of(
+                        context,
+                      ).showSnackBar(const SnackBar(content: Text('已复制版本信息')));
+                    },
+                  ),
+                  const Divider(indent: 52),
+                  ListTile(
+                    leading: const Icon(Icons.code_rounded),
+                    title: const Text('GitHub 项目主页'),
+                    trailing: const Icon(Icons.open_in_new_rounded, size: 19),
+                    onTap: () => _openExternalUrl(_repoUrl),
+                  ),
+                  const Divider(indent: 52),
+                  ListTile(
+                    leading: const Icon(Icons.help_outline_rounded),
+                    title: const Text('帮助与反馈'),
+                    subtitle: const Text('查看使用说明、提交问题或功能建议'),
+                    trailing: const Icon(Icons.open_in_new_rounded, size: 19),
+                    onTap: () => _openExternalUrl(_issuesUrl),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('设置')),
+      body: body,
     );
   }
 }
@@ -684,16 +877,14 @@ class _SettingsGroup extends StatelessWidget {
             ).textTheme.labelLarge?.copyWith(color: t.inkSecondary),
           ),
         ),
-        DecoratedBox(
-          decoration: BoxDecoration(
-            color: t.surfaceElevated,
+        Material(
+          color: t.surfaceElevated,
+          shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(PeachTheme.radiusLg),
-            border: Border.all(color: t.border),
+            side: BorderSide(color: t.border),
           ),
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(PeachTheme.radiusLg),
-            child: Column(children: children),
-          ),
+          clipBehavior: Clip.antiAlias,
+          child: Column(children: children),
         ),
       ],
     );

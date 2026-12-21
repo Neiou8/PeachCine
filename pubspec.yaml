@@ -1,7 +1,7 @@
 name: peachcine
-description: 桃匣 Android 客户端（app.peachcine.android）
+description: PeachCine Android 客户端（app.peachcine.android）
 publish_to: none
-version: 0.6.0+9
+version: 0.7.0+10
 environment:
   sdk: ^3.10.0
 dependencies:
