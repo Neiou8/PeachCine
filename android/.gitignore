@@ -1,0 +1,15 @@
+# Track the Gradle Wrapper for reproducible builds.
+/.gradle
+/captures/
+/local.properties
+GeneratedPluginRegistrant.java
+.cxx/
+
+# Remember to never publicly share your keystore.
+# See https://flutter.dev/to/reference-keystore
+key.properties
+**/*.keystore
+**/*.jks
+app.peachcine.android-signing.properties
+*.jks
+*.keystore
