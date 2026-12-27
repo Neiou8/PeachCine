@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -888,11 +891,277 @@ class _RankedStudio {
   final String? logoPath;
 }
 
+class _RealWatchItem {
+  const _RealWatchItem({
+    required this.assetId,
+    required this.title,
+    required this.coverPath,
+    required this.playSeconds,
+    required this.durationSeconds,
+    required this.maxReached,
+    required this.oCount,
+    required this.seekCount,
+    required this.lastPlayedMs,
+  });
+
+  final int assetId;
+  final String title;
+  final String? coverPath;
+  final double playSeconds;
+  final double durationSeconds;
+  final double maxReached;
+  final int oCount;
+  final int seekCount;
+  final int lastPlayedMs;
+
+  double? get realRatio => durationSeconds > 0
+      ? (playSeconds / durationSeconds).clamp(0.0, 99.0)
+      : null;
+
+  bool get isSkimmed =>
+      durationSeconds > 0 &&
+      playSeconds > 0 &&
+      maxReached > 0.6 &&
+      (playSeconds / durationSeconds) < (maxReached - 0.25);
+}
+
+class _RealWatchData {
+  const _RealWatchData({
+    required this.sourceLabel,
+    required this.syncedWithPeach,
+    required this.totalPlaySeconds,
+    required this.playedCount,
+    required this.seenCount,
+    required this.oTotal,
+    required this.skimmedCount,
+    required this.localSeekCount,
+    required this.replays,
+    required this.recent,
+    required this.activeDays30,
+    required this.peakHourRange,
+  });
+
+  final String sourceLabel;
+  final bool syncedWithPeach;
+  final double totalPlaySeconds;
+  final int playedCount;
+  final int seenCount;
+  final int oTotal;
+  final int skimmedCount;
+  final int localSeekCount;
+  final List<({int plays, int count})> replays;
+  final List<_RealWatchItem> recent;
+  final int activeDays30;
+  final String? peakHourRange;
+
+  bool get hasAnyData =>
+      totalPlaySeconds > 0 ||
+      playedCount > 0 ||
+      seenCount > 0 ||
+      oTotal > 0 ||
+      localSeekCount > 0 ||
+      recent.isNotEmpty ||
+      replays.isNotEmpty;
+
+  static String _formatSnapshotTime(int ms) {
+    final dt = DateTime.fromMillisecondsSinceEpoch(ms);
+    final mm = dt.month.toString().padLeft(2, '0');
+    final dd = dt.day.toString().padLeft(2, '0');
+    final hh = dt.hour.toString().padLeft(2, '0');
+    final mi = dt.minute.toString().padLeft(2, '0');
+    return '$mm-$dd $hh:$mi';
+  }
+
+  static _RealWatchData build({
+    required Json stats,
+    required LocalWatchSummary local,
+    required bool syncEnabled,
+    required bool fromRemote,
+    bool fromCache = false,
+    int? cachedSyncedAt,
+  }) {
+    final consumption = object(stats['consumption']);
+    final hasRemoteConsumption = consumption.isNotEmpty;
+    final remoteSecs =
+        consumption['play_seconds'] is num &&
+            (consumption['play_seconds'] as num).isFinite
+        ? (consumption['play_seconds'] as num).toDouble()
+        : null;
+    final remotePlayed = integer(consumption['played']);
+    final remoteSeen = integer(consumption['seen']);
+    final remoteOTotal = integer(consumption['o_total']);
+    final remoteSkimmed = integer(consumption['skimmed']);
+
+    final localFloor = fromRemote
+        ? local.confirmedTotalPlaySeconds
+        : local.totalPlaySeconds;
+    final totalPlaySeconds = (hasRemoteConsumption && remoteSecs != null)
+        ? math.max(
+            remoteSecs + local.localOnlyPlaySeconds + local.unsentPlaySeconds,
+            localFloor,
+          )
+        : localFloor;
+    final playedCount = hasRemoteConsumption && remotePlayed != null
+        ? math.max(remotePlayed, local.playedCount)
+        : local.playedCount;
+    final seenCount = hasRemoteConsumption && remoteSeen != null
+        ? (fromRemote ? remoteSeen : math.max(remoteSeen, local.watchedCount))
+        : local.watchedCount;
+    final oTotal = hasRemoteConsumption && remoteOTotal != null
+        ? (fromRemote
+              ? remoteOTotal
+              : math.max(remoteOTotal, local.totalClimaxCount))
+        : local.totalClimaxCount;
+    final skimmedCount = hasRemoteConsumption && remoteSkimmed != null
+        ? (fromRemote
+              ? remoteSkimmed
+              : math.max(remoteSkimmed, local.skimmedCount))
+        : local.skimmedCount;
+
+    final remoteReplays = <({int plays, int count})>[];
+    for (final row in objects(stats['replays'])) {
+      final k = integer(row['k']) ?? 0;
+      final n = integer(row['n']) ?? 0;
+      if (k > 0 && n > 0) {
+        remoteReplays.add((plays: k, count: n));
+      }
+    }
+    final replays = remoteReplays.isNotEmpty ? remoteReplays : local.replays;
+
+    final localById = {for (final item in local.recent) item.assetId: item};
+    final recent = <_RealWatchItem>[];
+    final seenIds = <int>{};
+    for (final row in objects(stats['recent'])) {
+      if (row['id'] is! int) continue;
+      final kind = string(row['kind']);
+      if (kind.isNotEmpty && kind != 'library') continue;
+      final id = row['id'] as int;
+      if (!seenIds.add(id)) continue;
+      final asset = Asset.fromJson(row);
+      final localRow = localById[id];
+      final remotePlaySecs =
+          row['play_seconds'] is num && (row['play_seconds'] as num).isFinite
+          ? (row['play_seconds'] as num).toDouble().clamp(0.0, 1e9)
+          : 0.0;
+      final remoteDur =
+          row['duration'] is num && (row['duration'] as num).isFinite
+          ? (row['duration'] as num).toDouble().clamp(0.0, 1e9)
+          : 0.0;
+      final remoteMax =
+          row['max_reached'] is num && (row['max_reached'] as num).isFinite
+          ? (row['max_reached'] as num).toDouble().clamp(0.0, 1.0)
+          : 0.0;
+      final remoteLast = safeUnixSecondsToMs(row['last_played']) ?? 0;
+      final remoteO = integer(row['o_count']);
+      final remoteSeeks = integer(row['seek_count']) ?? 0;
+      final itemFloor = fromRemote
+          ? (localRow?.confirmedPlaySeconds ?? 0.0)
+          : (localRow?.playSeconds ?? 0.0);
+      final mergedPlaySecs = math.max(
+        remotePlaySecs +
+            (localRow?.localOnlyPlaySeconds ?? 0.0) +
+            (localRow?.unsentPlaySeconds ?? 0.0),
+        itemFloor,
+      );
+      recent.add(
+        _RealWatchItem(
+          assetId: id,
+          title: asset.title,
+          coverPath: asset.cover(2) ?? localRow?.coverPath,
+          playSeconds: mergedPlaySecs,
+          durationSeconds: remoteDur > 0
+              ? remoteDur
+              : (localRow?.durationSeconds ?? 0.0),
+          maxReached: math.max(remoteMax, localRow?.maxReached ?? 0.0),
+          oCount: fromRemote
+              ? (remoteO ?? localRow?.oCount ?? 0)
+              : math.max(remoteO ?? 0, localRow?.oCount ?? 0),
+          seekCount: math.max(remoteSeeks, localRow?.seekCount ?? 0),
+          lastPlayedMs: math.max(remoteLast, localRow?.lastPlayedAt ?? 0),
+        ),
+      );
+    }
+    for (final item in local.recent) {
+      if (!seenIds.add(item.assetId)) continue;
+      recent.add(
+        _RealWatchItem(
+          assetId: item.assetId,
+          title: item.title,
+          coverPath: item.coverPath,
+          playSeconds: item.playSeconds,
+          durationSeconds: item.durationSeconds,
+          maxReached: item.maxReached,
+          oCount: item.oCount,
+          seekCount: item.seekCount,
+          lastPlayedMs: item.lastPlayedAt,
+        ),
+      );
+    }
+    recent.sort((a, b) {
+      final ts = b.lastPlayedMs.compareTo(a.lastPlayedMs);
+      if (ts != 0) return ts;
+      return b.playSeconds.compareTo(a.playSeconds);
+    });
+
+    final activity = object(stats['play_activity']);
+    var activeDays30 = 0;
+    final cutoff = DateTime.now().subtract(const Duration(days: 30));
+    for (final row in objects(activity['days'])) {
+      final count = integer(row['count']) ?? 0;
+      if (count <= 0) continue;
+      final parsed = DateTime.tryParse(string(row['date']));
+      if (parsed != null && !parsed.isBefore(cutoff)) {
+        activeDays30++;
+      }
+    }
+    final hourBuckets = <int, int>{};
+    for (final row in objects(activity['hours'])) {
+      final hour = integer(row['hour']);
+      final count = integer(row['count']) ?? 0;
+      if (hour == null || hour < 0 || hour > 23 || count <= 0) continue;
+      final slot = (hour ~/ 2) * 2;
+      hourBuckets[slot] = (hourBuckets[slot] ?? 0) + count;
+    }
+    String? peakHourRange;
+    if (hourBuckets.isNotEmpty) {
+      final best = hourBuckets.entries.reduce(
+        (a, b) => a.value >= b.value ? a : b,
+      );
+      final start = best.key.toString().padLeft(2, '0');
+      final end = ((best.key + 2) % 24).toString().padLeft(2, '0');
+      peakHourRange = '$start:00–$end:00';
+    }
+
+    final sourceLabel = fromRemote
+        ? (syncEnabled ? '与 Peach 双向同步' : 'Peach 服务端统计')
+        : fromCache
+        ? (cachedSyncedAt != null && cachedSyncedAt > 0
+              ? '上次同步快照 · ${_formatSnapshotTime(cachedSyncedAt)}'
+              : '上次同步快照')
+        : '本机观影统计';
+    return _RealWatchData(
+      sourceLabel: sourceLabel,
+      syncedWithPeach: fromRemote && syncEnabled,
+      totalPlaySeconds: totalPlaySeconds,
+      playedCount: playedCount,
+      seenCount: seenCount,
+      oTotal: oTotal,
+      skimmedCount: skimmedCount,
+      localSeekCount: local.totalSeekCount,
+      replays: replays,
+      recent: recent.take(10).toList(),
+      activeDays30: activeDays30,
+      peakHourRange: peakHourRange,
+    );
+  }
+}
+
 class _StatsViewData {
   const _StatsViewData({
     required this.videoCount,
     required this.imageCount,
     required this.totalBytes,
+    required this.hasLibraryDuration,
     required this.durationLabel,
     required this.durationSeconds,
     required this.playedCount,
@@ -903,12 +1172,14 @@ class _StatsViewData {
     required this.performers,
     required this.tags,
     required this.studios,
+    required this.realWatch,
     required this.partialError,
   });
 
   final int? videoCount;
   final int imageCount;
   final int? totalBytes;
+  final bool hasLibraryDuration;
   final String durationLabel;
   final num? durationSeconds;
   final int? playedCount;
@@ -919,12 +1190,18 @@ class _StatsViewData {
   final List<_RankedPerformer> performers;
   final List<_RankedTag> tags;
   final List<_RankedStudio> studios;
+  final _RealWatchData realWatch;
   final bool partialError;
 
   factory _StatsViewData.parse(
     Json stats,
     Json tops, {
     required bool partialError,
+    required LocalWatchSummary localWatch,
+    required bool syncEnabled,
+    required bool hasRemoteStats,
+    bool hasCachedStats = false,
+    int? cachedSyncedAt,
   }) {
     final byLoc = objects(stats['by_loc']);
     final byMedium = objects(stats['by_medium']);
@@ -1114,12 +1391,25 @@ class _StatsViewData {
       studios.add(_RankedStudio(name: name, count: count, logoPath: logoPath));
     }
 
+    final realWatch = _RealWatchData.build(
+      stats: stats,
+      local: localWatch,
+      syncEnabled: syncEnabled,
+      fromRemote: hasRemoteStats,
+      fromCache: !hasRemoteStats && hasCachedStats,
+      cachedSyncedAt: cachedSyncedAt,
+    );
+    final effectiveDurationSeconds = hasLibraryDuration
+        ? durationSeconds
+        : (durationSeconds != null ? realWatch.totalPlaySeconds : null);
+
     return _StatsViewData(
       videoCount: videoCount,
       imageCount: imageCount,
       totalBytes: totalBytes,
+      hasLibraryDuration: hasLibraryDuration,
       durationLabel: durationLabel,
-      durationSeconds: durationSeconds,
+      durationSeconds: effectiveDurationSeconds,
       playedCount: playedCount,
       likedCount: likedCount,
       qualities: qualities,
@@ -1128,6 +1418,7 @@ class _StatsViewData {
       performers: performers,
       tags: tags,
       studios: studios,
+      realWatch: realWatch,
       partialError: partialError,
     );
   }
@@ -1154,19 +1445,39 @@ class _StatsPageState extends ConsumerState<StatsPage> {
       }
     }
 
+    final syncEnabled = await repo.isSyncEnabled();
     final results = await Future.wait([
       safeGet('/api/stats'),
       safeGet('/api/tops', {'n': '20'}),
     ]);
     final (stats, statsError) = results[0];
     final (tops, topsError) = results[1];
-    if (stats == null && tops == null) {
+    final localWatch = await repo.localWatchSummary();
+    final cachedStats = stats == null
+        ? await repo.cachedRemoteWatchStats()
+        : null;
+    final hasLocalWatch =
+        localWatch.recent.isNotEmpty ||
+        localWatch.playedCount > 0 ||
+        localWatch.totalPlaySeconds > 0 ||
+        localWatch.watchedCount > 0 ||
+        localWatch.totalClimaxCount > 0 ||
+        localWatch.totalSeekCount > 0;
+    if (stats == null &&
+        tops == null &&
+        cachedStats == null &&
+        !hasLocalWatch) {
       throw statsError ?? topsError ?? const PeachFailure('无法加载片库统计');
     }
     return _StatsViewData.parse(
-      stats ?? const {},
+      stats ?? cachedStats ?? const {},
       tops ?? const {},
       partialError: statsError != null || topsError != null,
+      localWatch: localWatch,
+      syncEnabled: syncEnabled,
+      hasRemoteStats: stats != null,
+      hasCachedStats: stats == null && cachedStats != null,
+      cachedSyncedAt: integer(cachedStats?['synced_at']),
     );
   }
 
@@ -1180,7 +1491,15 @@ class _StatsPageState extends ConsumerState<StatsPage> {
         key: ObjectKey(repo),
         load: () => _load(repo),
         builder: (data, refresh) => RefreshIndicator(
-          onRefresh: refresh,
+          onRefresh: () async {
+            if (await repo.isSyncEnabled()) {
+              await repo.syncQuietly().timeout(
+                const Duration(seconds: 6),
+                onTimeout: () => false,
+              );
+            }
+            await refresh();
+          },
           child: ListView(
             physics: const AlwaysScrollableScrollPhysics(),
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 36),
@@ -1191,6 +1510,15 @@ class _StatsPageState extends ConsumerState<StatsPage> {
                   child: OfflineBanner(text: '部分统计数据加载失败，已显示可用内容'),
                 ),
               _StatsOverviewCard(data: data),
+              if (data.realWatch.hasAnyData) ...[
+                const SizedBox(height: 16),
+                _RealWatchStatsCard(
+                  watch: data.realWatch,
+                  showDurationTile:
+                      data.hasLibraryDuration || data.durationSeconds == null,
+                  onOpenAsset: (id) => context.push('/item/$id'),
+                ),
+              ],
               if (data.locations.isNotEmpty || data.lengths.isNotEmpty) ...[
                 const SizedBox(height: 16),
                 _InventoryBreakdownCard(data: data),
@@ -1934,6 +2262,299 @@ class _TopStudiosCard extends StatelessWidget {
               Divider(height: 1, indent: 14, endIndent: 14, color: t.border),
           ],
         ],
+      ),
+    );
+  }
+}
+
+class _RealWatchStatsCard extends StatelessWidget {
+  const _RealWatchStatsCard({
+    required this.watch,
+    required this.showDurationTile,
+    required this.onOpenAsset,
+  });
+
+  final _RealWatchData watch;
+  final bool showDurationTile;
+  final ValueChanged<int> onOpenAsset;
+
+  String _formatPercent(double ratio) =>
+      '${(ratio.clamp(0.0, 9.99) * 100).round()}%';
+
+  List<({String label, int count})> _groupedReplays() {
+    var once = 0, twice = 0, threePlus = 0;
+    for (final entry in watch.replays) {
+      if (entry.plays == 1) {
+        once += entry.count;
+      } else if (entry.plays == 2) {
+        twice += entry.count;
+      } else if (entry.plays >= 3) {
+        threePlus += entry.count;
+      }
+    }
+    return [
+      if (once > 0) (label: '播过 1 次', count: once),
+      if (twice > 0) (label: '播过 2 次', count: twice),
+      if (threePlus > 0) (label: '3 次及以上', count: threePlus),
+    ];
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = context.peach;
+    final replayChips = _groupedReplays();
+    final metrics = [
+      if (showDurationTile)
+        (
+          icon: Icons.play_circle_outline_rounded,
+          label: '真实观看时长',
+          value: _formatStatsDuration(watch.totalPlaySeconds),
+          sub: watch.localSeekCount > 0
+              ? '本机跳转 ${_formatThousands(watch.localSeekCount)} 次'
+              : null,
+          highlight: true,
+        )
+      else
+        (
+          icon: Icons.check_circle_outline_rounded,
+          label: '标记已看',
+          value: '${_formatThousands(watch.seenCount)} 部',
+          sub: watch.localSeekCount > 0
+              ? '本机跳转 ${_formatThousands(watch.localSeekCount)} 次'
+              : null,
+          highlight: true,
+        ),
+      (
+        icon: Icons.local_fire_department_rounded,
+        label: '累计高潮',
+        value: '${_formatThousands(watch.oTotal)} 次',
+        sub: null,
+        highlight: false,
+      ),
+      (
+        icon: Icons.fast_forward_rounded,
+        label: '快进略看',
+        value: '${_formatThousands(watch.skimmedCount)} 部',
+        sub: watch.activeDays30 > 0 ? '近 30 天观影 ${watch.activeDays30} 天' : null,
+        highlight: false,
+      ),
+      (
+        icon: Icons.movie_filter_outlined,
+        label: '已播作品',
+        value: '${_formatThousands(watch.playedCount)} 部',
+        sub: showDurationTile && watch.seenCount > 0
+            ? '已看 ${_formatThousands(watch.seenCount)} 部'
+            : null,
+        highlight: false,
+      ),
+    ];
+
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: t.surfaceElevated,
+        borderRadius: BorderRadius.circular(PeachTheme.radiusLg),
+        border: Border.all(color: t.border),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(
+                  '真实观看数据',
+                  style: Theme.of(
+                    context,
+                  ).textTheme.titleMedium?.copyWith(color: t.inkPrimary),
+                ),
+                PeachMetaChip(
+                  watch.sourceLabel,
+                  positive: watch.syncedWithPeach,
+                  icon: watch.syncedWithPeach
+                      ? Icons.sync_rounded
+                      : Icons.insights_rounded,
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            if (!watch.hasAnyData)
+              Text(
+                '播放影片后会自动记录真实观看时长、跳转次数与实看占比，开启 Peach 同步后可与服务端双向汇总。',
+                style: Theme.of(
+                  context,
+                ).textTheme.bodySmall?.copyWith(color: t.inkSecondary),
+              )
+            else ...[
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  final columns = constraints.maxWidth >= 280 ? 2 : 1;
+                  const spacing = 10.0;
+                  final itemWidth = columns == 2
+                      ? (constraints.maxWidth - spacing) / 2
+                      : constraints.maxWidth;
+                  return Wrap(
+                    spacing: spacing,
+                    runSpacing: spacing,
+                    children: [
+                      for (final metric in metrics)
+                        SizedBox(
+                          width: itemWidth,
+                          child: _MetricTile(
+                            icon: metric.icon,
+                            label: metric.label,
+                            value: metric.value,
+                            sub: metric.sub,
+                            highlight: metric.highlight,
+                          ),
+                        ),
+                    ],
+                  );
+                },
+              ),
+              if (watch.peakHourRange != null) ...[
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    PeachMetaChip(
+                      '常看时段 ${watch.peakHourRange}',
+                      icon: Icons.nights_stay_outlined,
+                    ),
+                    if (watch.activeDays30 > 0)
+                      PeachMetaChip(
+                        '近 30 天活跃 ${watch.activeDays30} 天',
+                        icon: Icons.calendar_month_outlined,
+                      ),
+                  ],
+                ),
+              ],
+              if (replayChips.isNotEmpty) ...[
+                const SizedBox(height: 14),
+                Divider(height: 1, color: t.border),
+                const SizedBox(height: 12),
+                Text('重刷分布', style: Theme.of(context).textTheme.titleSmall),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final chip in replayChips)
+                      PeachMetaChip(
+                        '${chip.label} · ${_formatThousands(chip.count)} 部',
+                      ),
+                  ],
+                ),
+              ],
+              if (watch.recent.isNotEmpty) ...[
+                const SizedBox(height: 14),
+                Divider(height: 1, color: t.border),
+                const SizedBox(height: 12),
+                Text('最近真实观看', style: Theme.of(context).textTheme.titleSmall),
+                const SizedBox(height: 8),
+                for (var i = 0; i < watch.recent.length; i++) ...[
+                  Builder(
+                    builder: (context) {
+                      final item = watch.recent[i];
+                      final real = item.realRatio;
+                      final details = <String>[
+                        if (item.playSeconds > 0)
+                          '实看 ${_formatStatsDuration(item.playSeconds)}',
+                        if (real != null) '实看 ${_formatPercent(real)}',
+                        if (item.maxReached > 0)
+                          '最远 ${_formatPercent(item.maxReached)}',
+                        if (item.seekCount > 0) '跳转 ${item.seekCount} 次',
+                        if (item.oCount > 0) '高潮 ×${item.oCount}',
+                      ];
+                      return Material(
+                        color: Colors.transparent,
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(
+                            PeachTheme.radiusMd,
+                          ),
+                          onTap: () => onOpenAsset(item.assetId),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 8),
+                            child: Row(
+                              children: [
+                                SizedBox(
+                                  width: 64,
+                                  child: PeachImage(
+                                    item.coverPath,
+                                    ratio: 1.5,
+                                    borderRadius: 8,
+                                    placeholderIcon: Icons.movie_outlined,
+                                  ),
+                                ),
+                                const SizedBox(width: 12),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        item.title,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .bodyMedium
+                                            ?.copyWith(
+                                              color: t.inkPrimary,
+                                              fontWeight: FontWeight.w500,
+                                            ),
+                                      ),
+                                      const SizedBox(height: 3),
+                                      Text(
+                                        details.isEmpty
+                                            ? '已记录观看'
+                                            : details.join(' · '),
+                                        maxLines: 2,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .labelSmall
+                                            ?.copyWith(
+                                              color: t.inkSecondary,
+                                              fontFeatures: const [
+                                                FontFeature.tabularFigures(),
+                                              ],
+                                            ),
+                                      ),
+                                      if (item.isSkimmed) ...[
+                                        const SizedBox(height: 4),
+                                        const PeachMetaChip(
+                                          '快进略看',
+                                          icon: Icons.fast_forward_rounded,
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                Icon(
+                                  Icons.chevron_right_rounded,
+                                  size: 18,
+                                  color: t.inkTertiary,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                  if (i < watch.recent.length - 1)
+                    Divider(height: 1, color: t.border),
+                ],
+              ],
+            ],
+          ],
+        ),
       ),
     );
   }

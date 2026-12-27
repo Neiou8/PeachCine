@@ -20,11 +20,13 @@ class PeachFailure implements Exception {
   const PeachFailure(
     this.message, {
     this.status,
+    this.code,
     this.offline = false,
     this.uncertain = false,
   });
   final String message;
   final int? status;
+  final String? code;
   final bool offline;
   final bool uncertain;
   @override
@@ -42,6 +44,22 @@ bool _isUncertainWriteDrop(DioException error) {
 
 int? _nonNegativeInt(Object? value) =>
     value is int && value >= 0 ? value : null;
+
+double? _nonNegativeDouble(Object? value) =>
+    value is num && value.isFinite && value >= 0 ? value.toDouble() : null;
+
+double? _ratioDouble(Object? value) =>
+    value is num && value.isFinite && value >= 0 && value <= 1.0
+    ? value.toDouble()
+    : null;
+
+String? _extractErrorCode(Object? data) {
+  if (data is Map) {
+    final code = string(data['code']).trim();
+    if (code.isNotEmpty) return code;
+  }
+  return null;
+}
 
 class PeachApi {
   PeachApi(this.server, String token)
@@ -104,14 +122,16 @@ class PeachApi {
       )).data;
     } on DioException catch (error) {
       final status = error.response?.statusCode;
+      final code = _extractErrorCode(error.response?.data);
       throw switch (status) {
-        401 => const PeachFailure('Token 无效，请在设置中重新填写', status: 401),
-        404 => const PeachFailure('服务端没有找到该资源', status: 404),
-        409 => const PeachFailure('Peach 当前为只读模式，已保留在本机', status: 409),
+        401 => PeachFailure('Token 无效，请在设置中重新填写', status: 401, code: code),
+        404 => PeachFailure('服务端没有找到该资源', status: 404, code: code),
+        409 => PeachFailure('Peach 当前为只读模式，已保留在本机', status: 409, code: code),
         null => const PeachFailure(offlineMessage, offline: true),
         _ => PeachFailure(
           'Peach 请求失败（HTTP $status）',
           status: status,
+          code: code,
           offline: status >= 500,
         ),
       };
@@ -231,7 +251,7 @@ class PeachApi {
       throw const PeachFailure('服务端没有找到该资源', status: 404);
     }
     if (value['error'] != null || value['ok'] == false) {
-      throw const PeachFailure('Peach 未能处理此请求');
+      throw PeachFailure('Peach 未能处理此请求', code: _extractErrorCode(value));
     }
     return value;
   }
@@ -250,6 +270,7 @@ final connectionProvider = AsyncNotifierProvider<Connection, PeachApi?>(
 final watchedVersionProvider = StateProvider<int>((_) => 0);
 final savedVersionProvider = StateProvider<int>((_) => 0);
 final climaxVersionProvider = StateProvider<int>((_) => 0);
+final watchStatsVersionProvider = StateProvider<int>((_) => 0);
 
 final repoProvider = Provider<Repository>((ref) {
   final repo = Repository(
@@ -258,6 +279,8 @@ final repoProvider = Provider<Repository>((ref) {
     onWatchedChanged: () => ref.read(watchedVersionProvider.notifier).state++,
     onSavedChanged: () => ref.read(savedVersionProvider.notifier).state++,
     onClimaxChanged: () => ref.read(climaxVersionProvider.notifier).state++,
+    onWatchStatsChanged: () =>
+        ref.read(watchStatsVersionProvider.notifier).state++,
   );
   ref.onDispose(repo.dispose);
   return repo;
@@ -313,7 +336,12 @@ class Connection extends AsyncNotifier<PeachApi?> {
         : ServerAddress(config.read<String>('host'), config.read<int>('port'));
     final changed = old != null && old.display != server.display;
     if (previous != null) {
-      ref.read(repoProvider).clearImageCache();
+      final oldRepo = ref.read(repoProvider);
+      if (changed) {
+        oldRepo.dispose();
+      } else {
+        oldRepo.clearImageCache();
+      }
     }
     await _storage.write(key: _key(server), value: token);
     await _db.transaction(() async {
@@ -327,9 +355,14 @@ class Connection extends AsyncNotifier<PeachApi?> {
           'saved_works',
           'search_history',
           'sync_outbox',
+          'asset_climax',
+          'asset_watch_stats',
         ]) {
           await _db.customStatement('DELETE FROM $table');
         }
+        await _db.customStatement(
+          "DELETE FROM settings WHERE key='last_sync_at' OR key LIKE 'peach_watch_stats_cache%'",
+        );
       }
       await _db.customStatement(
         "INSERT OR REPLACE INTO server_config VALUES (1,?,?,'http',?)",
@@ -364,6 +397,7 @@ class SyncReport {
     this.pushedProgress = 0,
     this.pulledClimax = 0,
     this.pushedClimax = 0,
+    this.pulledWatchStats = 0,
     this.pushedPlays = 0,
     this.failedWrites = 0,
     this.readOnly = false,
@@ -379,12 +413,18 @@ class SyncReport {
       pushedProgress,
       pulledClimax,
       pushedClimax,
+      pulledWatchStats,
       pushedPlays,
       failedWrites;
   final bool readOnly;
 
   int get pulledTotal =>
-      pulledWatched + pulledLater + pulledWants + pulledProgress + pulledClimax;
+      pulledWatched +
+      pulledLater +
+      pulledWants +
+      pulledProgress +
+      pulledClimax +
+      pulledWatchStats;
   int get pushedTotal =>
       pushedWatched +
       pushedLater +
@@ -403,6 +443,7 @@ class Repository {
     this.onWatchedChanged,
     this.onSavedChanged,
     this.onClimaxChanged,
+    this.onWatchStatsChanged,
   }) {
     api.writeGate = () => !_disposed && (_syncEnabledCache ?? false);
   }
@@ -411,6 +452,7 @@ class Repository {
   final void Function()? onWatchedChanged;
   final void Function()? onSavedChanged;
   final void Function()? onClimaxChanged;
+  final void Function()? onWatchStatsChanged;
 
   static const _maxCachedImages = 120;
   static const _maxMissingImages = 500;
@@ -423,6 +465,33 @@ class Repository {
   bool _disposed = false;
   bool? _syncEnabledCache;
   bool _serverReadOnly = false;
+  int _remoteWatchFetchSeq = 0;
+  final Map<int, int> _appliedRemotePlaySeq = {};
+  final Map<int, int> _appliedRemoteActivitySeq = {};
+  final Set<int> _verifiedRemoteSecsIds = {};
+  final Set<int> _verifiedRemoteSeeksIds = {};
+  final Set<int> _inFlightProgressAssetIds = {};
+  String get _serverKey => api.server.display;
+  String get _watchStatsCacheKey => 'peach_watch_stats_cache.$_serverKey';
+  bool _isStaleRemotePlay(int id, int fetchSeq) =>
+      (_appliedRemotePlaySeq[id] ?? 0) > fetchSeq;
+  bool _isStaleRemoteActivity(int id, int fetchSeq) =>
+      (_appliedRemoteActivitySeq[id] ?? 0) > fetchSeq;
+  bool _matchesServerOutbox(Json payload) {
+    final sk = string(payload['server_key']);
+    return sk.isEmpty || sk == _serverKey;
+  }
+
+  Future<bool> _isActiveServerTx() async {
+    if (_disposed) return false;
+    final row = await db
+        .customSelect('SELECT host, port FROM server_config WHERE id=1')
+        .getSingleOrNull();
+    if (row == null) return true;
+    return row.read<String>('host') == api.server.host &&
+        row.read<int>('port') == api.server.port;
+  }
+
   int _syncEpoch = 0;
   int _localRev = 0;
   int _outboxSeq = 0;
@@ -684,8 +753,13 @@ class Repository {
 
   Future<({AssetDetail detail, bool cached})> detail(int id) async {
     final startRev = _localRev;
+    final fetchSeq = ++_remoteWatchFetchSeq;
     try {
       final data = await api.json('/api/item', {'id': '$id'});
+      if (_disposed) {
+        final asset = Asset.fromJson(data);
+        return (detail: AssetDetail(asset, data), cached: false);
+      }
       final asset = Asset.fromJson(data);
       final sanitized = <String, dynamic>{
         ...asset.toJson(),
@@ -715,15 +789,32 @@ class Repository {
           data['sample_images'],
         ).map((row) => {'n': integer(row['n'])}).toList(),
         'o_count': (integer(data['o_count']) ?? 0).clamp(0, 1 << 30),
+        if (_nonNegativeInt(data['play_count']) != null)
+          'play_count': _nonNegativeInt(data['play_count']),
+        if (_nonNegativeDouble(data['play_seconds']) != null)
+          'play_seconds': _nonNegativeDouble(data['play_seconds']),
+        if (_nonNegativeInt(data['seek_count']) != null)
+          'seek_count': _nonNegativeInt(data['seek_count']),
+        if (_ratioDouble(data['max_reached']) != null)
+          'max_reached': _ratioDouble(data['max_reached']),
+        if (_ratioDouble(data['leave_ratio']) != null)
+          'leave_ratio': _ratioDouble(data['leave_ratio']),
       };
       await db.customStatement(
         'INSERT OR REPLACE INTO item_detail_cache VALUES (?,?,?)',
         [id, jsonEncode(sanitized), db.now],
       );
       if (await isSyncEnabled()) {
-        await _mirrorDetailState(id, asset, data, startRev);
-      } else if (data.containsKey('o_count')) {
-        await _seedClimaxIfAbsent(id, integer(data['o_count']) ?? 0, startRev);
+        await _mirrorDetailState(id, asset, data, startRev, fetchSeq);
+      } else {
+        if (data.containsKey('o_count')) {
+          await _seedClimaxIfAbsent(
+            id,
+            integer(data['o_count']) ?? 0,
+            startRev,
+          );
+        }
+        await _seedWatchStatsIfAbsent(id, asset, data, startRev, fetchSeq);
       }
       return (detail: AssetDetail(asset, sanitized), cached: false);
     } on PeachFailure catch (error) {
@@ -843,10 +934,14 @@ class Repository {
   }
 
   Future<void> recordPlay(int id, int positionMs, String title) async {
+    if (_disposed) return;
     final syncOn = await isSyncEnabled();
+    if (_disposed) return;
     final now = db.now;
     _markMutated('play', '$id');
+    var written = false;
     await db.transaction(() async {
+      if (!await _isActiveServerTx()) return;
       await db.customStatement(
         'INSERT OR IGNORE INTO play_history VALUES (?,?,?)',
         [id, now, positionMs],
@@ -857,12 +952,33 @@ class Repository {
           [id, title],
         );
       }
+      await db.customStatement(
+        '''
+        INSERT INTO asset_watch_stats
+          (server_key, asset_id, local_play_count, last_played_at, updated_at)
+        VALUES (?,?,?,?,?)
+        ON CONFLICT(server_key, asset_id) DO UPDATE SET
+          local_play_count = asset_watch_stats.local_play_count + excluded.local_play_count,
+          last_played_at = MAX(asset_watch_stats.last_played_at, excluded.last_played_at),
+          updated_at = excluded.updated_at
+        ''',
+        [_serverKey, id, syncOn ? 0 : 1, now, now],
+      );
       if (syncOn) {
         final prev = await _readOutbox('play', '$id');
         final count = (integer(prev?.payload['count']) ?? 0) + 1;
-        await _upsertOutbox('play', '$id', {'count': count}, now);
+        final ambCount = integer(prev?.payload['ambiguous_count']) ?? 0;
+        final ambBase = integer(prev?.payload['ambiguous_base_plays']);
+        await _upsertOutbox('play', '$id', {
+          'count': count,
+          if (ambCount > 0) 'ambiguous_count': ambCount,
+          if (ambCount > 0 && ambBase != null) 'ambiguous_base_plays': ambBase,
+        }, now);
       }
+      written = true;
     });
+    if (!written || _disposed) return;
+    onWatchStatsChanged?.call();
     if (syncOn) {
       unawaited(_flushEntity('play', '$id'));
     }
@@ -873,15 +989,28 @@ class Repository {
     int position,
     int duration,
     bool finished, {
+    bool ended = false,
     bool syncRemote = false,
     int deltaMs = 0,
+    int seeks = 0,
   }) {
+    if (_disposed) return Future<void>.value();
     final now = db.now;
+    final safeDeltaMs = deltaMs > 0 ? deltaMs : 0;
+    final safeSeeks = seeks > 0 ? seeks : 0;
+    final durSec = duration > 0 ? duration / 1000.0 : 0.0;
+    final ratio = ended
+        ? 1.0
+        : (duration > 0 ? (position / duration).clamp(0.0, 1.0) : null);
     _markMutated('progress', '$id');
     if (finished) _markMutated('watched', '$id');
+    var written = false;
     var shouldFlushProgress = false;
     var shouldFlushWatched = false;
     final write = db.transaction(() async {
+      if (!await _isActiveServerTx()) return;
+      final syncOn = await isSyncEnabled();
+      if (_disposed) return;
       await db.customStatement(
         '''
         INSERT INTO playback_progress (asset_id, position_ms, duration_ms, finished, updated_at)
@@ -894,27 +1023,79 @@ class Repository {
         ''',
         [id, position, duration, finished ? 1 : 0, now],
       );
-      if (syncRemote && await isSyncEnabled()) {
+      await db.customStatement(
+        '''
+        INSERT INTO asset_watch_stats
+          (server_key, asset_id, local_play_seconds, local_seek_count,
+           local_max_reached, local_leave_ratio, duration_seconds, last_played_at, updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(server_key, asset_id) DO UPDATE SET
+          local_play_seconds = asset_watch_stats.local_play_seconds + excluded.local_play_seconds,
+          local_seek_count = asset_watch_stats.local_seek_count + excluded.local_seek_count,
+          local_max_reached = MAX(asset_watch_stats.local_max_reached, excluded.local_max_reached),
+          local_leave_ratio = COALESCE(excluded.local_leave_ratio, asset_watch_stats.local_leave_ratio),
+          duration_seconds = CASE
+            WHEN excluded.duration_seconds > 0 THEN excluded.duration_seconds
+            ELSE asset_watch_stats.duration_seconds
+          END,
+          last_played_at = MAX(asset_watch_stats.last_played_at, excluded.last_played_at),
+          updated_at = excluded.updated_at
+        ''',
+        [
+          _serverKey,
+          id,
+          syncOn ? 0.0 : safeDeltaMs / 1000.0,
+          syncOn ? 0 : safeSeeks,
+          syncOn ? 0.0 : (ratio ?? 0.0),
+          syncOn ? null : ratio,
+          durSec,
+          now,
+          now,
+        ],
+      );
+      if (syncOn && (syncRemote || safeDeltaMs > 0 || safeSeeks > 0)) {
         final prev = await _readOutbox('progress', '$id');
         final prevDelta = integer(prev?.payload['delta_ms']) ?? 0;
+        final prevSeeks = integer(prev?.payload['seeks']) ?? 0;
+        final prevAmbDelta = integer(prev?.payload['ambiguous_delta_ms']) ?? 0;
+        final prevAmbSeeks = integer(prev?.payload['ambiguous_seeks']) ?? 0;
+        final prevAmbBaseSecs = prev?.payload['ambiguous_base_secs'];
+        final prevAmbBaseSeeks = integer(prev?.payload['ambiguous_base_seeks']);
         final prevFinished = flag(prev?.payload['finished']);
+        final prevEnded = flag(prev?.payload['ended']);
         await _upsertOutbox('progress', '$id', {
           'position_ms': position,
           'duration_ms': duration,
           'finished': prevFinished || finished,
-          'delta_ms': prevDelta + (deltaMs > 0 ? deltaMs : 0),
+          'ended': prevEnded || ended,
+          'delta_ms': prevDelta + safeDeltaMs,
+          'seeks': prevSeeks + safeSeeks,
+          if (prevAmbDelta > 0) 'ambiguous_delta_ms': prevAmbDelta,
+          if (prevAmbSeeks > 0) 'ambiguous_seeks': prevAmbSeeks,
+          if ((prevAmbDelta > 0 || prevAmbSeeks > 0) && prevAmbBaseSecs is num)
+            'ambiguous_base_secs': prevAmbBaseSecs.toDouble(),
+          if ((prevAmbDelta > 0 || prevAmbSeeks > 0) &&
+              prevAmbBaseSeeks != null)
+            'ambiguous_base_seeks': prevAmbBaseSeeks,
         }, now);
-        shouldFlushProgress = true;
-        if (finished) {
-          await _upsertOutbox('watched', '$id', {'watched': true}, now);
-          shouldFlushWatched = true;
+        if (syncRemote) {
+          shouldFlushProgress = true;
+          if (finished) {
+            await _upsertOutbox('watched', '$id', {'watched': true}, now);
+            shouldFlushWatched = true;
+          }
         }
       }
+      written = true;
     });
     progressVersion++;
     progressSaved = write
         .then((_) {
+          if (!written || _disposed) return;
           if (finished) onWatchedChanged?.call();
+          if (safeDeltaMs > 0 || safeSeeks > 0 || finished || ended) {
+            onWatchStatsChanged?.call();
+          }
           if (shouldFlushProgress) {
             unawaited(_flushEntity('progress', '$id'));
           }
@@ -924,6 +1105,315 @@ class Repository {
         })
         .catchError((Object _) {});
     return write;
+  }
+
+  Future<AssetWatchStats?> assetWatchStats(int id) async {
+    await progressSaved;
+    final row = await db
+        .customSelect(
+          '''
+          SELECT asset_id, remote_play_count, remote_play_seconds, remote_seek_count,
+                 remote_max_reached, remote_leave_ratio,
+                 local_play_count, local_play_seconds, local_seek_count,
+                 local_max_reached, local_leave_ratio,
+                 duration_seconds, last_played_at, updated_at
+          FROM asset_watch_stats
+          WHERE server_key=? AND asset_id=?
+          ''',
+          variables: [Variable(_serverKey), Variable(id)],
+        )
+        .getSingleOrNull();
+    final playOutbox = await _readOutbox('play', '$id');
+    final progressOutbox = await _readOutbox('progress', '$id');
+    final pendingPlays =
+        (integer(playOutbox?.payload['count']) ?? 0) +
+        (integer(playOutbox?.payload['ambiguous_count']) ?? 0);
+    final pendingDeltaMs =
+        (integer(progressOutbox?.payload['delta_ms']) ?? 0) +
+        (integer(progressOutbox?.payload['ambiguous_delta_ms']) ?? 0);
+    final pendingSeeks =
+        (integer(progressOutbox?.payload['seeks']) ?? 0) +
+        (integer(progressOutbox?.payload['ambiguous_seeks']) ?? 0);
+    double? pendingRatio;
+    if (progressOutbox != null) {
+      final pEnded = flag(progressOutbox.payload['ended']);
+      final pPos = integer(progressOutbox.payload['position_ms']) ?? 0;
+      final pDur = integer(progressOutbox.payload['duration_ms']) ?? 0;
+      if (pEnded) {
+        pendingRatio = 1.0;
+      } else if (pDur > 0) {
+        pendingRatio = (pPos / pDur).clamp(0.0, 1.0);
+      }
+    }
+    if (row == null &&
+        pendingPlays == 0 &&
+        pendingDeltaMs == 0 &&
+        pendingSeeks == 0 &&
+        pendingRatio == null) {
+      return null;
+    }
+    final remotePlays = row?.read<int>('remote_play_count') ?? 0;
+    final remoteSecs = row?.read<double>('remote_play_seconds') ?? 0.0;
+    final remoteSeeks = row?.read<int>('remote_seek_count') ?? 0;
+    final remoteMax = row?.read<double>('remote_max_reached') ?? 0.0;
+    final remoteLeave = row?.readNullable<double>('remote_leave_ratio');
+    final localPlays = row?.read<int>('local_play_count') ?? 0;
+    final localSecs = row?.read<double>('local_play_seconds') ?? 0.0;
+    final localSeeks = row?.read<int>('local_seek_count') ?? 0;
+    final localMax = row?.read<double>('local_max_reached') ?? 0.0;
+    final localLeave = row?.readNullable<double>('local_leave_ratio');
+    var maxReached = remoteMax > localMax ? remoteMax : localMax;
+    if (pendingRatio != null && pendingRatio > maxReached) {
+      maxReached = pendingRatio;
+    }
+    final stats = AssetWatchStats(
+      assetId: id,
+      playCount: remotePlays + localPlays + pendingPlays,
+      playSeconds: remoteSecs + localSecs + (pendingDeltaMs / 1000.0),
+      seekCount: remoteSeeks + localSeeks + pendingSeeks,
+      maxReached: maxReached,
+      leaveRatio: pendingRatio ?? remoteLeave ?? localLeave,
+      durationSeconds: row?.read<double>('duration_seconds') ?? 0.0,
+      lastPlayedAt: row?.read<int>('last_played_at') ?? 0,
+      updatedAt: row?.read<int>('updated_at') ?? 0,
+    );
+    return stats.hasData ? stats : null;
+  }
+
+  Future<LocalWatchSummary> localWatchSummary() async {
+    await progressSaved;
+    return db.transaction(() async {
+      final playOutboxRows = await db
+          .customSelect(
+            "SELECT entity_key, payload FROM sync_outbox WHERE domain='play'",
+          )
+          .get();
+      final pendingPlaysById = <int, int>{};
+      for (final r in playOutboxRows) {
+        final id = int.tryParse(r.read<String>('entity_key'));
+        if (id == null) continue;
+        try {
+          final payload = object(jsonDecode(r.read<String>('payload')));
+          if (!_matchesServerOutbox(payload)) continue;
+          final count =
+              (integer(payload['count']) ?? 0) +
+              (integer(payload['ambiguous_count']) ?? 0);
+          if (count > 0) pendingPlaysById[id] = count;
+        } catch (_) {}
+      }
+      final progressOutboxRows = await db
+          .customSelect(
+            "SELECT entity_key, payload FROM sync_outbox WHERE domain='progress'",
+          )
+          .get();
+      final pendingDeltaById = <int, int>{};
+      final unsentDeltaById = <int, int>{};
+      final pendingSeeksById = <int, int>{};
+      final pendingRatioById = <int, double>{};
+      var totalUnsentMs = 0;
+      for (final r in progressOutboxRows) {
+        final id = int.tryParse(r.read<String>('entity_key'));
+        if (id == null) continue;
+        try {
+          final payload = object(jsonDecode(r.read<String>('payload')));
+          if (!_matchesServerOutbox(payload)) continue;
+          final rawUnsentMs = integer(payload['delta_ms']) ?? 0;
+          final ambDeltaMs = integer(payload['ambiguous_delta_ms']) ?? 0;
+          final deltaMs = rawUnsentMs + ambDeltaMs;
+          final seeks =
+              (integer(payload['seeks']) ?? 0) +
+              (integer(payload['ambiguous_seeks']) ?? 0);
+          if (deltaMs > 0) {
+            pendingDeltaById[id] = deltaMs;
+          }
+          if (rawUnsentMs > 0 && !_inFlightProgressAssetIds.contains(id)) {
+            unsentDeltaById[id] = rawUnsentMs;
+            totalUnsentMs += rawUnsentMs;
+          }
+          if (seeks > 0) pendingSeeksById[id] = seeks;
+          final pEnded = flag(payload['ended']);
+          final pPos = integer(payload['position_ms']) ?? 0;
+          final pDur = integer(payload['duration_ms']) ?? 0;
+          if (pEnded) {
+            pendingRatioById[id] = 1.0;
+          } else if (pDur > 0) {
+            pendingRatioById[id] = (pPos / pDur).clamp(0.0, 1.0);
+          }
+        } catch (_) {}
+      }
+
+      final rows = await db
+          .customSelect(
+            '''
+            SELECT
+              w.asset_id,
+              w.remote_play_count,
+              w.remote_play_seconds,
+              w.remote_seek_count,
+              w.remote_max_reached,
+              w.local_play_count,
+              w.local_play_seconds,
+              w.local_seek_count,
+              w.local_max_reached,
+              w.duration_seconds,
+              w.last_played_at,
+              w.updated_at,
+              COALESCE(l.title, t.title, '作品 ' || w.asset_id) AS title,
+              l.code,
+              l.cover_code,
+              COALESCE(l.has_cover, 0) AS has_cover,
+              COALESCE(c.count, 0) AS o_count
+            FROM asset_watch_stats w
+            LEFT JOIN library_cache l ON l.asset_id = w.asset_id
+            LEFT JOIN play_titles t ON t.asset_id = w.asset_id
+            LEFT JOIN asset_climax c ON c.asset_id = w.asset_id
+            WHERE w.server_key=?
+            ORDER BY w.last_played_at DESC, w.updated_at DESC
+            ''',
+            variables: [Variable(_serverKey)],
+          )
+          .get();
+
+      var playedCount = 0;
+      var totalPlaySeconds = 0.0;
+      var confirmedTotalPlaySeconds = 0.0;
+      var localOnlyPlaySeconds = 0.0;
+      var totalSeekCount = 0;
+      var skimmedCount = 0;
+      final replayBuckets = <int, int>{};
+      final recent = <LocalRecentWatchItem>[];
+      final seenIds = <int>{};
+
+      for (final row in rows) {
+        final id = row.read<int>('asset_id');
+        seenIds.add(id);
+        final plays =
+            row.read<int>('remote_play_count') +
+            row.read<int>('local_play_count') +
+            (pendingPlaysById[id] ?? 0);
+        final remoteSecs = row.read<double>('remote_play_seconds');
+        final localOnlySecs = row.read<double>('local_play_seconds');
+        final unsentSecs = (unsentDeltaById[id] ?? 0) / 1000.0;
+        final secs =
+            remoteSecs + localOnlySecs + ((pendingDeltaById[id] ?? 0) / 1000.0);
+        final confirmedSecs = remoteSecs + localOnlySecs + unsentSecs;
+        final seeks =
+            row.read<int>('remote_seek_count') +
+            row.read<int>('local_seek_count') +
+            (pendingSeeksById[id] ?? 0);
+        final remoteMax = row.read<double>('remote_max_reached');
+        final localMax = row.read<double>('local_max_reached');
+        final pendingRatio = pendingRatioById[id] ?? 0.0;
+        var maxReached = remoteMax > localMax ? remoteMax : localMax;
+        if (pendingRatio > maxReached) maxReached = pendingRatio;
+        final durSec = row.read<double>('duration_seconds');
+        if (plays <= 0 && secs <= 0 && maxReached <= 0 && seeks <= 0) {
+          continue;
+        }
+        playedCount++;
+        totalPlaySeconds += secs;
+        confirmedTotalPlaySeconds += confirmedSecs;
+        localOnlyPlaySeconds += localOnlySecs;
+        totalSeekCount += seeks;
+        if (durSec > 0 &&
+            secs > 0 &&
+            maxReached > 0.6 &&
+            (secs / durSec) < (maxReached - 0.25)) {
+          skimmedCount++;
+        }
+        if (plays > 0) {
+          replayBuckets[plays] = (replayBuckets[plays] ?? 0) + 1;
+        }
+        if (recent.length < 12) {
+          final hasCover = row.read<int>('has_cover') == 1;
+          final coverKey =
+              (row.readNullable<String>('cover_code') ??
+                      row.readNullable<String>('code'))
+                  ?.trim();
+          final coverPath = hasCover && coverKey != null && coverKey.isNotEmpty
+              ? Uri(
+                  path: '/cover',
+                  queryParameters: {'code': coverKey, 'thumb': '2'},
+                ).toString()
+              : null;
+          recent.add(
+            LocalRecentWatchItem(
+              assetId: id,
+              title: row.read<String>('title'),
+              code: row.readNullable<String>('code'),
+              coverPath: coverPath,
+              playCount: plays,
+              playSeconds: secs,
+              remotePlaySeconds: remoteSecs,
+              localOnlyPlaySeconds: localOnlySecs,
+              unsentPlaySeconds: unsentSecs,
+              durationSeconds: durSec,
+              maxReached: maxReached,
+              seekCount: seeks,
+              oCount: row.read<int>('o_count'),
+              lastPlayedAt: row.read<int>('last_played_at'),
+            ),
+          );
+        }
+      }
+
+      for (final id in {
+        ...pendingPlaysById.keys,
+        ...pendingDeltaById.keys,
+        ...pendingSeeksById.keys,
+      }) {
+        if (seenIds.contains(id)) continue;
+        final plays = pendingPlaysById[id] ?? 0;
+        final secs = (pendingDeltaById[id] ?? 0) / 1000.0;
+        final unsentSecs = (unsentDeltaById[id] ?? 0) / 1000.0;
+        final seeks = pendingSeeksById[id] ?? 0;
+        if (plays <= 0 && secs <= 0 && seeks <= 0) continue;
+        playedCount++;
+        totalPlaySeconds += secs;
+        confirmedTotalPlaySeconds += unsentSecs;
+        totalSeekCount += seeks;
+        if (plays > 0) {
+          replayBuckets[plays] = (replayBuckets[plays] ?? 0) + 1;
+        }
+      }
+
+      final watchedRow = await db
+          .customSelect(
+            'SELECT COUNT(*) AS n FROM playback_progress WHERE finished=1',
+          )
+          .getSingle();
+      final climaxRow = await db
+          .customSelect('SELECT COALESCE(SUM(count), 0) AS n FROM asset_climax')
+          .getSingle();
+      final sortedReplayKeys = replayBuckets.keys.toList()..sort();
+      return LocalWatchSummary(
+        playedCount: playedCount,
+        watchedCount: watchedRow.read<int>('n'),
+        totalPlaySeconds: totalPlaySeconds,
+        confirmedTotalPlaySeconds: confirmedTotalPlaySeconds,
+        localOnlyPlaySeconds: localOnlyPlaySeconds,
+        unsentPlaySeconds: totalUnsentMs / 1000.0,
+        totalSeekCount: totalSeekCount,
+        totalClimaxCount: climaxRow.read<int>('n'),
+        skimmedCount: skimmedCount,
+        recent: recent,
+        replays: [
+          for (final k in sortedReplayKeys)
+            (plays: k, count: replayBuckets[k]!),
+        ],
+      );
+    });
+  }
+
+  Future<Json?> cachedRemoteWatchStats() async {
+    final raw = await db.setting(_watchStatsCacheKey);
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      return decoded is Map<String, dynamic> ? decoded : null;
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<Set<int>> watchedIds() async {
@@ -951,18 +1441,24 @@ class Repository {
     int duration = 0,
     bool syncRemote = true,
   }) async {
+    if (_disposed) return;
     final syncOn = syncRemote && await isSyncEnabled();
+    if (_disposed) return;
     final now = db.now;
     _markMutated('watched', '$id');
+    var written = false;
     final write = db.transaction(() async {
+      if (!await _isActiveServerTx()) return;
       await _writeWatchedStatement(id, watched, duration: duration, now: now);
       if (syncOn) {
         await _upsertOutbox('watched', '$id', {'watched': watched}, now);
       }
+      written = true;
     });
     progressVersion++;
     progressSaved = write.catchError((Object _) {});
     await write;
+    if (!written || _disposed) return;
     onWatchedChanged?.call();
     if (syncOn) {
       unawaited(_flushEntity('watched', '$id'));
@@ -991,13 +1487,178 @@ class Repository {
           [now, id],
         );
 
+  static final _subtitleIdPattern = RegExp(r'^[A-Za-z0-9_-]{1,1600}$');
+  static const _subtitleLanguages = {'zh', 'en'};
+
+  static PeachFailure _mapSubtitleFailure(PeachFailure error) {
+    if (error.status == 404) {
+      return const PeachFailure(
+        '当前 Peach 服务端暂不支持在线字幕搜索，请升级服务端后重试',
+        status: 404,
+      );
+    }
+    return switch (error.code) {
+      'errors.subtitleSearch.unreachable' => const PeachFailure(
+        '无法连接在线字幕源，请检查 Peach 服务端网络或代理设置',
+      ),
+      'errors.subtitleSearch.queryInvalid' => const PeachFailure(
+        '请输入 3～200 个字符的关键词（如番号或片名）',
+      ),
+      'errors.subtitleSearch.searchPageMissing' => const PeachFailure(
+        '在线字幕源页面结构异常，请稍后重试',
+      ),
+      'errors.subtitleSearch.fileMissing' => const PeachFailure(
+        '该字幕文件暂不可用，请尝试其他结果',
+      ),
+      'errors.subtitleSearch.noTimeline' => const PeachFailure(
+        '该字幕缺少有效时间轴，无法加载',
+      ),
+      'errors.subtitleSearch.fileTooLarge' ||
+      'errors.subtitleSearch.responseTooLarge' => const PeachFailure(
+        '字幕文件过大，无法加载',
+      ),
+      'errors.subtitleSearch.formatUnsupported' => const PeachFailure(
+        '暂不支持该字幕格式',
+      ),
+      'errors.subtitleSearch.idInvalid' ||
+      'errors.subtitleSearch.urlUnsupported' => const PeachFailure(
+        '在线字幕地址无效，请重新搜索',
+      ),
+      _ => error,
+    };
+  }
+
+  Future<({List<OnlineSubtitleHit> results, bool more, String source})>
+  searchOnlineSubtitles(
+    String query, {
+    int offset = 0,
+    String language = 'zh',
+  }) async {
+    final trimmed = query.trim();
+    if (trimmed.length < 3 || trimmed.length > 200) {
+      throw const PeachFailure('请输入 3～200 个字符的关键词（如番号或片名）');
+    }
+    if (offset < 0 || offset >= 60 || offset % 6 != 0) {
+      throw const PeachFailure('分页参数无效');
+    }
+    final lang = _subtitleLanguages.contains(language) ? language : 'zh';
+    try {
+      final data = await api.json('/api/subtitles/search', {
+        'q': trimmed,
+        'offset': '$offset',
+        'language': lang,
+      });
+      final source = string(data['source']).trim().isEmpty
+          ? 'SubtitleCat'
+          : string(data['source']).trim();
+      final results = <OnlineSubtitleHit>[];
+      for (final row in objects(data['results'])) {
+        final hit = OnlineSubtitleHit.fromJson(row, source: source);
+        if (hit.id.isNotEmpty && _subtitleIdPattern.hasMatch(hit.id)) {
+          results.add(hit);
+        }
+      }
+      return (results: results, more: flag(data['more']), source: source);
+    } on PeachFailure catch (error) {
+      throw _mapSubtitleFailure(error);
+    }
+  }
+
+  Future<List<OnlineSubtitleFile>> onlineSubtitleFiles(
+    String subtitleId, {
+    String language = 'zh',
+  }) async {
+    final id = subtitleId.trim();
+    if (!_subtitleIdPattern.hasMatch(id)) {
+      throw const PeachFailure('在线字幕标识无效，请重新搜索');
+    }
+    final lang = _subtitleLanguages.contains(language) ? language : 'zh';
+    try {
+      final data = await api.json('/api/subtitles/subtitlecat/$id', {
+        'language': lang,
+      });
+      return objects(data['files'])
+          .map(OnlineSubtitleFile.fromJson)
+          .where((f) => f.playable && f.index >= 0)
+          .toList();
+    } on PeachFailure catch (error) {
+      throw _mapSubtitleFailure(error);
+    }
+  }
+
+  Future<({SubtitleTrack track, String text})> downloadOnlineSubtitle(
+    int assetId,
+    String subtitleId,
+    OnlineSubtitleFile file, {
+    String language = 'zh',
+    String displayName = '',
+  }) async {
+    final id = subtitleId.trim();
+    if (!_subtitleIdPattern.hasMatch(id) || file.index < 0) {
+      throw const PeachFailure('在线字幕标识无效，请重新搜索');
+    }
+    final lang = _subtitleLanguages.contains(language) ? language : 'zh';
+    try {
+      final content = await api.read<String>(
+        '/api/subtitles/subtitlecat/$id/${file.index}',
+        params: {'language': lang},
+        type: ResponseType.plain,
+      );
+      if (!isValidWebVtt(content)) {
+        throw const PeachFailure('字幕格式无效');
+      }
+      final validContent = content!;
+      final trackId = 'online:$id:${file.index}:$lang';
+      final langLabel = subtitleLanguageLabel(file.language);
+      final name = displayName.trim().isNotEmpty
+          ? '${displayName.trim()} · $langLabel'
+          : (file.name.isNotEmpty ? file.name : '在线字幕 · $langLabel');
+      await db.customStatement(
+        'INSERT OR REPLACE INTO subtitle_cache VALUES (?,?,?,?,?)',
+        [assetId, trackId, name, validContent, db.now],
+      );
+      return (
+        track: SubtitleTrack.cached(id: trackId, name: name),
+        text: validContent,
+      );
+    } on PeachFailure catch (error) {
+      throw _mapSubtitleFailure(error);
+    }
+  }
+
+  Future<List<SubtitleTrack>> cachedOnlineSubtitles(int assetId) async {
+    final rows = await db
+        .customSelect(
+          '''
+          SELECT track_id, name
+          FROM subtitle_cache
+          WHERE asset_id=? AND track_id LIKE 'online:%'
+          ORDER BY updated_at DESC
+          ''',
+          variables: [Variable(assetId)],
+        )
+        .get();
+    return [
+      for (final row in rows)
+        SubtitleTrack.cached(
+          id: row.read<String>('track_id'),
+          name: row.read<String>('name'),
+        ),
+    ];
+  }
+
   Future<String?> subtitle(int id, SubtitleTrack track) async {
+    if (track.isCachedOnline || track.path.isEmpty) {
+      final cached = await cachedSubtitle(id, track.id);
+      if (cached == null) throw const PeachFailure('本机字幕缓存已失效，请重新搜索');
+      return cached['text'];
+    }
     try {
       final content = await api.read<String>(
         track.path,
         type: ResponseType.plain,
       );
-      if (content == null || !content.trimLeft().startsWith('WEBVTT')) {
+      if (content == null || !isValidWebVtt(content)) {
         throw const PeachFailure('字幕格式无效');
       }
       await db.customStatement(
@@ -1056,11 +1717,15 @@ class Repository {
     String title, {
     bool syncRemote = true,
   }) async {
+    if (_disposed) return false;
     final syncOn = syncRemote && await isSyncEnabled();
+    if (_disposed) return false;
     final now = db.now;
     final entityKey = _outboxKey(kind, key);
     if (entityKey.isNotEmpty) _markMutated(kind, entityKey);
+    var written = false;
     final added = await db.transaction(() async {
+      if (!await _isActiveServerTx()) return false;
       final exists = await saved(kind, key);
       if (exists) {
         await db.customStatement(
@@ -1080,8 +1745,10 @@ class Repository {
           'code': key.trim(),
         }, now);
       }
+      written = true;
       return nextSaved;
     });
+    if (!written || _disposed) return added;
     onSavedChanged?.call();
     if (syncOn && entityKey.isNotEmpty) {
       unawaited(_flushEntity(kind, entityKey));
@@ -1094,11 +1761,15 @@ class Repository {
     String key, {
     bool syncRemote = true,
   }) async {
+    if (_disposed) return;
     final syncOn = syncRemote && await isSyncEnabled();
+    if (_disposed) return;
     final now = db.now;
     final entityKey = _outboxKey(kind, key);
     if (entityKey.isNotEmpty) _markMutated(kind, entityKey);
+    var written = false;
     await db.transaction(() async {
+      if (!await _isActiveServerTx()) return;
       await db.customStatement(
         'DELETE FROM saved_works WHERE kind=? AND work_key=?',
         [kind, key],
@@ -1109,7 +1780,9 @@ class Repository {
           'code': key.trim(),
         }, now);
       }
+      written = true;
     });
+    if (!written || _disposed) return;
     onSavedChanged?.call();
     if (syncOn && entityKey.isNotEmpty) {
       unawaited(_flushEntity(kind, entityKey));
@@ -1129,8 +1802,10 @@ class Repository {
     if (row == null) return null;
     try {
       final raw = row.read<String>('payload');
+      final parsed = object(jsonDecode(raw));
+      if (!_matchesServerOutbox(parsed)) return null;
       return (
-        payload: object(jsonDecode(raw)),
+        payload: parsed,
         rawPayload: raw,
         updatedAt: row.read<int>('updated_at'),
       );
@@ -1149,7 +1824,7 @@ class Repository {
     [
       domain,
       entityKey,
-      jsonEncode({...payload, 'ver': ++_outboxSeq}),
+      jsonEncode({...payload, 'server_key': _serverKey, 'ver': ++_outboxSeq}),
       updatedAt,
     ],
   );
@@ -1170,11 +1845,19 @@ class Repository {
   Future<Set<String>> _pendingOutboxKeys(String domain) async {
     final rows = await db
         .customSelect(
-          'SELECT entity_key FROM sync_outbox WHERE domain=?',
+          'SELECT entity_key, payload FROM sync_outbox WHERE domain=?',
           variables: [Variable(domain)],
         )
         .get();
-    return {for (final r in rows) r.read<String>('entity_key')};
+    final keys = <String>{};
+    for (final r in rows) {
+      try {
+        final parsed = object(jsonDecode(r.read<String>('payload')));
+        if (!_matchesServerOutbox(parsed)) continue;
+      } catch (_) {}
+      keys.add(r.read<String>('entity_key'));
+    }
+    return keys;
   }
 
   Future<int> pendingSyncCount() async {
@@ -1225,12 +1908,14 @@ class Repository {
   }
 
   Future<int> recordClimax(int id, {int delta = 1}) async {
-    if (delta == 0) return climaxCount(id);
+    if (_disposed || delta == 0) return climaxCount(id);
     final syncEnabled = await isSyncEnabled();
+    if (_disposed) return climaxCount(id);
     final key = '$id';
-    late int nextCount;
+    var nextCount = 0;
     var appliedDelta = 0;
     await db.transaction(() async {
+      if (!await _isActiveServerTx()) return;
       final row = await db
           .customSelect(
             'SELECT count FROM asset_climax WHERE asset_id=?',
@@ -1267,7 +1952,7 @@ class Repository {
       }
       _markMutated('o', key);
     });
-    if (appliedDelta == 0) return nextCount;
+    if (appliedDelta == 0 || _disposed) return nextCount;
     onClimaxChanged?.call();
     if (syncEnabled) {
       unawaited(_flushEntity('o', key));
@@ -1276,12 +1961,15 @@ class Repository {
   }
 
   Future<void> _seedClimaxIfAbsent(int id, int remoteO, int startRev) async {
+    if (_disposed) return;
     final normalized = remoteO.clamp(0, 1 << 30);
     if (normalized <= 0) return;
     final key = '$id';
     var changed = false;
     await db.transaction(() async {
-      if (_mutatedSince('o', key, startRev)) return;
+      if (!await _isActiveServerTx() || _mutatedSince('o', key, startRev)) {
+        return;
+      }
       final row = await db
           .customSelect(
             'SELECT count FROM asset_climax WHERE asset_id=?',
@@ -1296,7 +1984,91 @@ class Repository {
         changed = true;
       }
     });
-    if (changed) onClimaxChanged?.call();
+    if (changed && !_disposed) onClimaxChanged?.call();
+  }
+
+  Future<void> _seedWatchStatsIfAbsent(
+    int id,
+    Asset asset,
+    Json data,
+    int startRev,
+    int fetchSeq,
+  ) async {
+    if (_disposed) return;
+    final remotePlays = _nonNegativeInt(data['play_count']);
+    final remoteSecs = _nonNegativeDouble(data['play_seconds']);
+    final remoteSeeks = _nonNegativeInt(data['seek_count']);
+    final remoteMax = _ratioDouble(data['max_reached']);
+    final remoteLeave = _ratioDouble(data['leave_ratio']);
+    if (remotePlays == null &&
+        remoteSecs == null &&
+        remoteSeeks == null &&
+        remoteMax == null &&
+        remoteLeave == null) {
+      return;
+    }
+    if ((remotePlays ?? 0) == 0 &&
+        (remoteSecs ?? 0) == 0 &&
+        (remoteSeeks ?? 0) == 0 &&
+        (remoteMax ?? 0) == 0) {
+      return;
+    }
+    final key = '$id';
+    var changed = false;
+    await db.transaction(() async {
+      if (!await _isActiveServerTx() ||
+          _mutatedSince('progress', key, startRev) ||
+          _mutatedSince('play', key, startRev)) {
+        return;
+      }
+      final acceptPlay =
+          remotePlays != null && !_isStaleRemotePlay(id, fetchSeq);
+      final acceptAct =
+          (remoteSecs != null ||
+              remoteSeeks != null ||
+              remoteMax != null ||
+              remoteLeave != null) &&
+          !_isStaleRemoteActivity(id, fetchSeq);
+      if (!acceptPlay && !acceptAct) return;
+      final existing = await db
+          .customSelect(
+            'SELECT asset_id FROM asset_watch_stats WHERE server_key=? AND asset_id=?',
+            variables: [Variable(_serverKey), Variable(id)],
+          )
+          .getSingleOrNull();
+      if (existing == null) {
+        final durSec = (asset.duration ?? 0).toDouble();
+        final now = db.now;
+        await db.customStatement(
+          '''
+          INSERT INTO asset_watch_stats
+            (server_key, asset_id, remote_play_count, remote_play_seconds, remote_seek_count,
+             remote_max_reached, remote_leave_ratio, duration_seconds, last_played_at, updated_at)
+          VALUES (?,?,?,?,?,?,?,?,?,?)
+          ''',
+          [
+            _serverKey,
+            id,
+            acceptPlay ? remotePlays : 0,
+            acceptAct ? (remoteSecs ?? 0.0) : 0.0,
+            acceptAct ? (remoteSeeks ?? 0) : 0,
+            acceptAct ? (remoteMax ?? 0.0) : 0.0,
+            acceptAct ? remoteLeave : null,
+            durSec > 0 ? durSec : 0.0,
+            0,
+            now,
+          ],
+        );
+        if (acceptPlay) _appliedRemotePlaySeq[id] = fetchSeq;
+        if (acceptAct) {
+          _appliedRemoteActivitySeq[id] = fetchSeq;
+          if (remoteSecs != null) _verifiedRemoteSecsIds.add(id);
+          if (remoteSeeks != null) _verifiedRemoteSeeksIds.add(id);
+        }
+        changed = true;
+      }
+    });
+    if (changed && !_disposed) onWatchStatsChanged?.call();
   }
 
   Future<ServerVersionInfo> fetchServerVersion() async {
@@ -1385,6 +2157,9 @@ class Repository {
         _serverReadOnly = true;
         return _WriteOutcome.readOnly;
       }
+      if (failure.uncertain) {
+        return _WriteOutcome.uncertain;
+      }
       return _WriteOutcome.failed;
     } catch (_) {
       return _canWrite(epoch) ? _WriteOutcome.failed : _WriteOutcome.cancelled;
@@ -1411,6 +2186,9 @@ class Repository {
       if (failure.status == 409) {
         _serverReadOnly = true;
         return _WriteOutcome.readOnly;
+      }
+      if (failure.uncertain) {
+        return _WriteOutcome.uncertain;
       }
       return _WriteOutcome.failed;
     } catch (_) {
@@ -1495,327 +2273,806 @@ class Repository {
     String domain,
     String entityKey, {
     int? requiredEpoch,
-  }) => _serialized('$domain:$entityKey', () async {
-    for (var attempt = 0; attempt < 3; attempt++) {
-      if (!await isSyncEnabled()) return _WriteOutcome.cancelled;
-      final epoch = requiredEpoch ?? _syncEpoch;
-      if (!_canWrite(epoch)) return _WriteOutcome.cancelled;
-      final entry = await _readOutbox(domain, entityKey);
-      if (entry == null) return _WriteOutcome.ok;
-      final payload = entry.payload;
-      final rawPayload = entry.rawPayload;
-      final updatedAt = entry.updatedAt;
-      if (domain == 'play') {
-        final id = int.tryParse(entityKey);
-        if (id == null) {
-          await _clearOutboxIfUnchanged(
-            domain,
-            entityKey,
-            updatedAt,
-            rawPayload,
-          );
-          return _WriteOutcome.ok;
-        }
-        while (true) {
-          if (!_canWrite(epoch)) return _WriteOutcome.cancelled;
-          final current = await _readOutbox('play', entityKey);
-          if (current == null) return _WriteOutcome.ok;
-          final remaining = integer(current.payload['count']) ?? 0;
-          if (remaining <= 0) {
+  }) {
+    // 在入队前固定 epoch：既避免回填重发后、下一轮循环重新读取到新 epoch，
+    // 也避免在 _serialized 排队等待期间「关闭再开启同步」切换 epoch 后被旧调用体读走。
+    final epoch = requiredEpoch ?? _syncEpoch;
+    return _serialized('$domain:$entityKey', () async {
+      for (var attempt = 0; attempt < 3; attempt++) {
+        if (!await isSyncEnabled()) return _WriteOutcome.cancelled;
+        if (!_canWrite(epoch)) return _WriteOutcome.cancelled;
+        final entry = await _readOutbox(domain, entityKey);
+        if (entry == null) return _WriteOutcome.ok;
+        final payload = entry.payload;
+        final rawPayload = entry.rawPayload;
+        final updatedAt = entry.updatedAt;
+        if (domain == 'play') {
+          final id = int.tryParse(entityKey);
+          if (id == null) {
             await _clearOutboxIfUnchanged(
-              'play',
+              domain,
               entityKey,
-              current.updatedAt,
-              current.rawPayload,
+              updatedAt,
+              rawPayload,
             );
             return _WriteOutcome.ok;
           }
-          final result = await _postOutcome('/api/play', {
-            'id': id,
-          }, epoch: epoch);
-          if (result != _WriteOutcome.ok) return result;
-          await db.transaction(() async {
-            final latest = await _readOutbox('play', entityKey);
-            if (latest == null) return;
-            final nextCount = (integer(latest.payload['count']) ?? 1) - 1;
-            if (nextCount <= 0) {
-              await _clearOutboxIfUnchanged(
-                'play',
-                entityKey,
-                latest.updatedAt,
-                latest.rawPayload,
-              );
-            } else {
-              await _upsertOutbox('play', entityKey, {
-                'count': nextCount,
-              }, latest.updatedAt);
-            }
-          });
-        }
-      }
-      if (domain == 'o') {
-        final id = int.tryParse(entityKey);
-        if (id == null) {
-          await _clearOutboxIfUnchanged(
-            domain,
-            entityKey,
-            updatedAt,
-            rawPayload,
-          );
-          return _WriteOutcome.ok;
-        }
-        var alignedClimax = false;
-        var stepsSent = 0;
-        const maxStepsPerFlush = 20;
-        try {
-          while (stepsSent < maxStepsPerFlush) {
+          while (true) {
             if (!_canWrite(epoch)) return _WriteOutcome.cancelled;
-            final current = await _readOutbox('o', entityKey);
-            if (current == null) {
-              return _WriteOutcome.ok;
-            }
-            final ambiguousStep =
-                integer(current.payload['ambiguous_step']) ?? 0;
-            if (ambiguousStep != 0) {
-              // Prior single step dropped with uncertain server receipt: reconcile
-              // via GET while preserving any remaining unsent delta.
+            final current = await _readOutbox('play', entityKey);
+            if (current == null) return _WriteOutcome.ok;
+            final ambCount = integer(current.payload['ambiguous_count']) ?? 0;
+            if (ambCount > 0) {
+              final basePlays = integer(
+                current.payload['ambiguous_base_plays'],
+              );
+              final reconcileSeq = ++_remoteWatchFetchSeq;
               try {
                 final item = await api.json('/api/item', {'id': '$id'});
                 if (!_canWrite(epoch)) return _WriteOutcome.cancelled;
-                final serverO = _nonNegativeInt(item['o_count']);
-                if (serverO == null) return _WriteOutcome.failed;
+                final serverPlays = _nonNegativeInt(item['play_count']);
+                if (serverPlays == null) return _WriteOutcome.failed;
+                final valuesConfirmed =
+                    basePlays != null && (serverPlays - basePlays) >= ambCount;
+                // 读到旧值不能证明请求未送达。保留原增量，等待后续对账。
+                var updatedRemote = false;
+                var clearedAmbiguous = false;
                 await db.transaction(() async {
-                  final latest = await _readOutbox('o', entityKey);
-                  if (latest == null) return;
-                  final remainingAfter = integer(latest.payload['delta']) ?? 0;
-                  final targetLocal = (serverO + remainingAfter).clamp(
-                    0,
-                    1 << 30,
-                  );
+                  if (!await _isActiveServerTx() || !_canWrite(epoch)) return;
+                  if (_isStaleRemotePlay(id, reconcileSeq)) return;
+                  final now = db.now;
                   await db.customStatement(
-                    'INSERT OR REPLACE INTO asset_climax (asset_id, count, updated_at) VALUES (?,?,?)',
-                    [id, targetLocal, db.now],
+                    '''
+                  INSERT INTO asset_watch_stats
+                    (server_key, asset_id, remote_play_count, updated_at)
+                  VALUES (?,?,?,?)
+                  ON CONFLICT(server_key, asset_id) DO UPDATE SET
+                    remote_play_count = excluded.remote_play_count,
+                    updated_at = excluded.updated_at
+                  ''',
+                    [_serverKey, id, serverPlays, now],
                   );
-                  alignedClimax = true;
-                  if (remainingAfter == 0) {
+                  _appliedRemotePlaySeq[id] = reconcileSeq;
+                  updatedRemote = true;
+                  if (!valuesConfirmed) return;
+                  final latest = await _readOutbox('play', entityKey);
+                  if (latest == null) return;
+                  final remCount = integer(latest.payload['count']) ?? 0;
+                  if (remCount <= 0) {
                     await _clearOutboxIfUnchanged(
-                      'o',
+                      'play',
                       entityKey,
                       latest.updatedAt,
                       latest.rawPayload,
                     );
                   } else {
-                    await _upsertOutbox('o', entityKey, {
-                      'delta': remainingAfter,
+                    await _upsertOutbox('play', entityKey, {
+                      'count': remCount,
                     }, latest.updatedAt);
+                    _markMutated('play', entityKey);
                   }
-                  _markMutated('o', entityKey);
+                  clearedAmbiguous = true;
                 });
-                continue;
+                if (updatedRemote && !_disposed) onWatchStatsChanged?.call();
+                if (clearedAmbiguous) continue;
+                return _WriteOutcome.failed;
               } catch (_) {
                 return _canWrite(epoch)
                     ? _WriteOutcome.failed
                     : _WriteOutcome.cancelled;
               }
             }
-            final remaining = integer(current.payload['delta']) ?? 0;
-            if (remaining == 0) {
+            final remaining = integer(current.payload['count']) ?? 0;
+            if (remaining <= 0) {
               await _clearOutboxIfUnchanged(
-                'o',
+                'play',
                 entityKey,
                 current.updatedAt,
                 current.rawPayload,
               );
               return _WriteOutcome.ok;
             }
-            final step = remaining > 0 ? 1 : -1;
-            _inFlightClimaxKeys.add(entityKey);
-            try {
-              final (result, resp) = await _postJsonOutcome('/api/feedback', {
-                'id': id,
-                'kind': step > 0 ? 'o' : 'o-undo',
-              }, epoch: epoch);
-              if (result == _WriteOutcome.uncertain) {
-                await db.transaction(() async {
-                  final latest = await _readOutbox('o', entityKey);
-                  if (latest == null) return;
-                  final currentDelta = integer(latest.payload['delta']) ?? step;
-                  await _upsertOutbox('o', entityKey, {
-                    'delta': currentDelta - step,
-                    'ambiguous_step': step,
-                  }, latest.updatedAt);
-                  _markMutated('o', entityKey);
-                });
-                return _WriteOutcome.failed;
-              }
-              if (result != _WriteOutcome.ok) {
-                await db.transaction(() async {
-                  final latest = await _readOutbox('o', entityKey);
-                  if (latest != null &&
-                      (integer(latest.payload['ambiguous_step']) ?? 0) == 0 &&
-                      (integer(latest.payload['delta']) ?? 0) == 0) {
-                    await _clearOutboxIfUnchanged(
-                      'o',
-                      entityKey,
-                      latest.updatedAt,
-                      latest.rawPayload,
-                    );
-                  }
-                });
-                return result;
-              }
-              stepsSent++;
-              final serverO = _nonNegativeInt(resp?['o_count']);
-              await db.transaction(() async {
-                final latest = await _readOutbox('o', entityKey);
-                final currentDelta = integer(latest?.payload['delta']) ?? step;
-                final nextDelta = currentDelta - step;
-                if (nextDelta == 0) {
-                  if (latest != null) {
-                    await _clearOutboxIfUnchanged(
-                      'o',
-                      entityKey,
-                      latest.updatedAt,
-                      latest.rawPayload,
-                    );
-                  }
-                  if (serverO != null) {
-                    final clamped = serverO.clamp(0, 1 << 30);
+            int? preSendPlays;
+            if (_appliedRemotePlaySeq.containsKey(id)) {
+              final preRow = await db
+                  .customSelect(
+                    'SELECT remote_play_count FROM asset_watch_stats WHERE server_key=? AND asset_id=?',
+                    variables: [Variable(_serverKey), Variable(id)],
+                  )
+                  .getSingleOrNull();
+              preSendPlays = preRow?.read<int>('remote_play_count');
+            } else {
+              final baseSeq = ++_remoteWatchFetchSeq;
+              try {
+                final item = await api.json('/api/item', {'id': '$id'});
+                if (!_canWrite(epoch)) return _WriteOutcome.cancelled;
+                final serverPlays = _nonNegativeInt(item['play_count']);
+                if (serverPlays != null) {
+                  preSendPlays = serverPlays;
+                  await db.transaction(() async {
+                    if (!await _isActiveServerTx() ||
+                        _isStaleRemotePlay(id, baseSeq)) {
+                      return;
+                    }
                     await db.customStatement(
-                      'INSERT OR REPLACE INTO asset_climax (asset_id, count, updated_at) VALUES (?,?,?)',
-                      [id, clamped, db.now],
+                      '''
+                    INSERT INTO asset_watch_stats
+                      (server_key, asset_id, remote_play_count, updated_at)
+                    VALUES (?,?,?,?)
+                    ON CONFLICT(server_key, asset_id) DO UPDATE SET
+                      remote_play_count = excluded.remote_play_count,
+                      updated_at = excluded.updated_at
+                    ''',
+                      [_serverKey, id, serverPlays, db.now],
                     );
-                    alignedClimax = true;
-                  }
-                  _markMutated('o', entityKey);
-                } else {
-                  await _upsertOutbox('o', entityKey, {
-                    'delta': nextDelta,
-                  }, latest?.updatedAt ?? db.now);
-                  _markMutated('o', entityKey);
+                    _appliedRemotePlaySeq[id] = baseSeq;
+                  });
                 }
-              });
-            } finally {
-              _inFlightClimaxKeys.remove(entityKey);
+              } catch (_) {
+                // Unknown baseline stays null so uncertain drops are never falsely cleared.
+              }
             }
+            final (result, _) = await _postJsonOutcome('/api/play', {
+              'id': id,
+            }, epoch: epoch);
+            if (result == _WriteOutcome.uncertain ||
+                (result == _WriteOutcome.cancelled && !_disposed)) {
+              await db.transaction(() async {
+                if (!await _isActiveServerTx()) return;
+                final latest = await _readOutbox('play', entityKey);
+                if (latest == null) return;
+                final curCount = integer(latest.payload['count']) ?? 0;
+                if (curCount <= 0) return;
+                final prevAmb = integer(latest.payload['ambiguous_count']) ?? 0;
+                final prevBase = integer(
+                  latest.payload['ambiguous_base_plays'],
+                );
+                final base = prevBase ?? preSendPlays;
+                await _upsertOutbox('play', entityKey, {
+                  'count': curCount - 1,
+                  'ambiguous_count': prevAmb + 1,
+                  'ambiguous_base_plays': ?base,
+                }, latest.updatedAt);
+                _markMutated('play', entityKey);
+              });
+              return result == _WriteOutcome.cancelled
+                  ? _WriteOutcome.cancelled
+                  : _WriteOutcome.failed;
+            }
+            if (result != _WriteOutcome.ok) return result;
+            var committed = false;
+            await db.transaction(() async {
+              if (!await _isActiveServerTx()) return;
+              final latest = await _readOutbox('play', entityKey);
+              if (latest == null) return;
+              final nextCount = (integer(latest.payload['count']) ?? 1) - 1;
+              final curAmb = integer(latest.payload['ambiguous_count']) ?? 0;
+              final curAmbBase = integer(
+                latest.payload['ambiguous_base_plays'],
+              );
+              if (nextCount <= 0 && curAmb <= 0) {
+                await _clearOutboxIfUnchanged(
+                  'play',
+                  entityKey,
+                  latest.updatedAt,
+                  latest.rawPayload,
+                );
+              } else {
+                await _upsertOutbox('play', entityKey, {
+                  'count': nextCount > 0 ? nextCount : 0,
+                  if (curAmb > 0) 'ambiguous_count': curAmb,
+                  if (curAmb > 0 && curAmbBase != null)
+                    'ambiguous_base_plays': curAmbBase,
+                }, latest.updatedAt);
+              }
+              final now = db.now;
+              await db.customStatement(
+                '''
+              INSERT INTO asset_watch_stats
+                (server_key, asset_id, remote_play_count, last_played_at, updated_at)
+              VALUES (?,?,1,?,?)
+              ON CONFLICT(server_key, asset_id) DO UPDATE SET
+                remote_play_count = asset_watch_stats.remote_play_count + 1,
+                last_played_at = MAX(asset_watch_stats.last_played_at, excluded.last_played_at),
+                updated_at = excluded.updated_at
+              ''',
+                [_serverKey, id, now, now],
+              );
+              committed = true;
+            });
+            if (committed && !_disposed) onWatchStatsChanged?.call();
           }
-          return await _readOutbox('o', entityKey) == null
-              ? _WriteOutcome.ok
-              : _WriteOutcome.pending;
-        } finally {
-          _inFlightClimaxKeys.remove(entityKey);
-          if (alignedClimax) onClimaxChanged?.call();
         }
-      }
-      if (domain == 'progress') {
-        final id = int.tryParse(entityKey);
-        if (id == null) {
-          await _clearOutboxIfUnchanged(
-            domain,
-            entityKey,
-            updatedAt,
-            rawPayload,
-          );
-          return _WriteOutcome.ok;
-        }
-        final posMs = integer(payload['position_ms']) ?? 0;
-        final durMs = integer(payload['duration_ms']) ?? 0;
-        final finished = flag(payload['finished']);
-        final totalDelta = integer(payload['delta_ms']) ?? 0;
-        const maxDeltaMs = 86400 * 1000;
-        final chunkDelta = totalDelta.clamp(0, maxDeltaMs);
-        final seconds = finished ? 0.0 : (posMs / 1000).clamp(0.0, 604800.0);
-        final putRes = await _putOutcome(
-          '/api/player/memory',
-          {
-            'position': {'seconds': seconds, 'updated_at': updatedAt},
-          },
-          params: {'video': 'item:$id'},
-          epoch: epoch,
-        );
-        if (putRes != _WriteOutcome.ok) return putRes;
-        final actRes = await _postOutcome('/api/activity', {
-          'id': id,
-          'position': (posMs / 1000).clamp(0.0, 604800.0),
-          'duration': (durMs / 1000).clamp(0.0, 604800.0),
-          'delta': chunkDelta / 1000,
-          'ended': finished,
-          'seeks': 0,
-        }, epoch: epoch);
-        if (actRes != _WriteOutcome.ok) return actRes;
-        await db.transaction(() async {
-          final latest = await _readOutbox('progress', entityKey);
-          if (latest == null) return;
-          final latestDelta = integer(latest.payload['delta_ms']) ?? 0;
-          final nextDelta = latestDelta > chunkDelta
-              ? latestDelta - chunkDelta
-              : 0;
-          if (latest.updatedAt == updatedAt &&
-              latest.rawPayload == rawPayload &&
-              nextDelta == 0) {
+        if (domain == 'o') {
+          final id = int.tryParse(entityKey);
+          if (id == null) {
             await _clearOutboxIfUnchanged(
-              'progress',
+              domain,
               entityKey,
               updatedAt,
               rawPayload,
             );
-          } else {
-            await _upsertOutbox('progress', entityKey, {
-              ...latest.payload,
-              'delta_ms': nextDelta,
-            }, latest.updatedAt);
-            _markMutated('progress', entityKey);
+            return _WriteOutcome.ok;
           }
-        });
+          var alignedClimax = false;
+          var stepsSent = 0;
+          const maxStepsPerFlush = 20;
+          try {
+            while (stepsSent < maxStepsPerFlush) {
+              if (!_canWrite(epoch)) return _WriteOutcome.cancelled;
+              final current = await _readOutbox('o', entityKey);
+              if (current == null) {
+                return _WriteOutcome.ok;
+              }
+              final ambiguousStep =
+                  integer(current.payload['ambiguous_step']) ?? 0;
+              if (ambiguousStep != 0) {
+                // Prior single step dropped with uncertain server receipt: reconcile
+                // via GET while preserving any remaining unsent delta.
+                try {
+                  final item = await api.json('/api/item', {'id': '$id'});
+                  if (!_canWrite(epoch)) return _WriteOutcome.cancelled;
+                  final serverO = _nonNegativeInt(item['o_count']);
+                  if (serverO == null) return _WriteOutcome.failed;
+                  await db.transaction(() async {
+                    if (!await _isActiveServerTx()) return;
+                    final latest = await _readOutbox('o', entityKey);
+                    if (latest == null) return;
+                    final remainingAfter =
+                        integer(latest.payload['delta']) ?? 0;
+                    final targetLocal = (serverO + remainingAfter).clamp(
+                      0,
+                      1 << 30,
+                    );
+                    await db.customStatement(
+                      'INSERT OR REPLACE INTO asset_climax (asset_id, count, updated_at) VALUES (?,?,?)',
+                      [id, targetLocal, db.now],
+                    );
+                    alignedClimax = true;
+                    if (remainingAfter == 0) {
+                      await _clearOutboxIfUnchanged(
+                        'o',
+                        entityKey,
+                        latest.updatedAt,
+                        latest.rawPayload,
+                      );
+                    } else {
+                      await _upsertOutbox('o', entityKey, {
+                        'delta': remainingAfter,
+                      }, latest.updatedAt);
+                    }
+                    _markMutated('o', entityKey);
+                  });
+                  continue;
+                } catch (_) {
+                  return _canWrite(epoch)
+                      ? _WriteOutcome.failed
+                      : _WriteOutcome.cancelled;
+                }
+              }
+              final remaining = integer(current.payload['delta']) ?? 0;
+              if (remaining == 0) {
+                await _clearOutboxIfUnchanged(
+                  'o',
+                  entityKey,
+                  current.updatedAt,
+                  current.rawPayload,
+                );
+                return _WriteOutcome.ok;
+              }
+              final step = remaining > 0 ? 1 : -1;
+              _inFlightClimaxKeys.add(entityKey);
+              try {
+                final (result, resp) = await _postJsonOutcome('/api/feedback', {
+                  'id': id,
+                  'kind': step > 0 ? 'o' : 'o-undo',
+                }, epoch: epoch);
+                if (result == _WriteOutcome.uncertain) {
+                  await db.transaction(() async {
+                    if (!await _isActiveServerTx()) return;
+                    final latest = await _readOutbox('o', entityKey);
+                    if (latest == null) return;
+                    final currentDelta =
+                        integer(latest.payload['delta']) ?? step;
+                    await _upsertOutbox('o', entityKey, {
+                      'delta': currentDelta - step,
+                      'ambiguous_step': step,
+                    }, latest.updatedAt);
+                    _markMutated('o', entityKey);
+                  });
+                  return _WriteOutcome.failed;
+                }
+                if (result != _WriteOutcome.ok) {
+                  await db.transaction(() async {
+                    if (!await _isActiveServerTx()) return;
+                    final latest = await _readOutbox('o', entityKey);
+                    if (latest != null &&
+                        (integer(latest.payload['ambiguous_step']) ?? 0) == 0 &&
+                        (integer(latest.payload['delta']) ?? 0) == 0) {
+                      await _clearOutboxIfUnchanged(
+                        'o',
+                        entityKey,
+                        latest.updatedAt,
+                        latest.rawPayload,
+                      );
+                    }
+                  });
+                  return result;
+                }
+                stepsSent++;
+                final serverO = _nonNegativeInt(resp?['o_count']);
+                await db.transaction(() async {
+                  if (!await _isActiveServerTx()) return;
+                  final latest = await _readOutbox('o', entityKey);
+                  final currentDelta =
+                      integer(latest?.payload['delta']) ?? step;
+                  final nextDelta = currentDelta - step;
+                  if (nextDelta == 0) {
+                    if (latest != null) {
+                      await _clearOutboxIfUnchanged(
+                        'o',
+                        entityKey,
+                        latest.updatedAt,
+                        latest.rawPayload,
+                      );
+                    }
+                    if (serverO != null) {
+                      final clamped = serverO.clamp(0, 1 << 30);
+                      await db.customStatement(
+                        'INSERT OR REPLACE INTO asset_climax (asset_id, count, updated_at) VALUES (?,?,?)',
+                        [id, clamped, db.now],
+                      );
+                      alignedClimax = true;
+                    }
+                    _markMutated('o', entityKey);
+                  } else {
+                    await _upsertOutbox('o', entityKey, {
+                      'delta': nextDelta,
+                    }, latest?.updatedAt ?? db.now);
+                    _markMutated('o', entityKey);
+                  }
+                });
+              } finally {
+                _inFlightClimaxKeys.remove(entityKey);
+              }
+            }
+            return await _readOutbox('o', entityKey) == null
+                ? _WriteOutcome.ok
+                : _WriteOutcome.pending;
+          } finally {
+            _inFlightClimaxKeys.remove(entityKey);
+            if (alignedClimax) onClimaxChanged?.call();
+          }
+        }
+        if (domain == 'progress') {
+          final id = int.tryParse(entityKey);
+          if (id == null) {
+            await _clearOutboxIfUnchanged(
+              domain,
+              entityKey,
+              updatedAt,
+              rawPayload,
+            );
+            return _WriteOutcome.ok;
+          }
+          final ambDelta = integer(payload['ambiguous_delta_ms']) ?? 0;
+          final ambSeeks = integer(payload['ambiguous_seeks']) ?? 0;
+          if (ambDelta > 0 || ambSeeks > 0) {
+            // Prior /api/activity chunk dropped or cancelled in flight: reconcile
+            // via GET /api/item. Clear ambiguous batch ONLY when a non-stale
+            // response advances strictly beyond a known pre-send baseline;
+            // otherwise preserve it without blind re-POST.
+            final baseSecs = payload['ambiguous_base_secs'] is num
+                ? (payload['ambiguous_base_secs'] as num).toDouble()
+                : null;
+            final baseSeeks = integer(payload['ambiguous_base_seeks']);
+            final reconcileSeq = ++_remoteWatchFetchSeq;
+            try {
+              final item = await api.json('/api/item', {'id': '$id'});
+              if (!_canWrite(epoch)) return _WriteOutcome.cancelled;
+              final serverSecs = _nonNegativeDouble(item['play_seconds']);
+              final serverSeeks = _nonNegativeInt(item['seek_count']);
+              final serverMax = _ratioDouble(item['max_reached']);
+              final serverLeave = _ratioDouble(item['leave_ratio']);
+              if (serverSecs == null && serverSeeks == null) {
+                return _WriteOutcome.failed;
+              }
+              final expectedSecs = ambDelta / 1000.0;
+              final tolerance = expectedSecs < 0.1 ? expectedSecs * 0.5 : 0.05;
+              final secsConfirmed =
+                  ambDelta <= 0 ||
+                  (serverSecs != null &&
+                      baseSecs != null &&
+                      serverSecs > baseSecs &&
+                      (serverSecs - baseSecs) >= expectedSecs - tolerance);
+              final seeksConfirmed =
+                  ambSeeks <= 0 ||
+                  (serverSeeks != null &&
+                      baseSeeks != null &&
+                      (serverSeeks - baseSeeks) >= ambSeeks);
+              final valuesConfirmed = secsConfirmed && seeksConfirmed;
+              // 读到旧值不能证明请求未送达。保留原增量，等待后续对账。
+              var reconciled = false;
+              var clearedAmbiguous = false;
+              await db.transaction(() async {
+                if (!await _isActiveServerTx() || !_canWrite(epoch)) return;
+                if (_isStaleRemoteActivity(id, reconcileSeq)) return;
+                final now = db.now;
+                await db.customStatement(
+                  '''
+                INSERT INTO asset_watch_stats
+                  (server_key, asset_id, remote_play_seconds, remote_seek_count,
+                   remote_max_reached, remote_leave_ratio, updated_at)
+                VALUES (?,?,?,?,?,?,?)
+                ON CONFLICT(server_key, asset_id) DO UPDATE SET
+                  remote_play_seconds = COALESCE(?, asset_watch_stats.remote_play_seconds),
+                  remote_seek_count = COALESCE(?, asset_watch_stats.remote_seek_count),
+                  remote_max_reached = COALESCE(?, asset_watch_stats.remote_max_reached),
+                  remote_leave_ratio = COALESCE(?, asset_watch_stats.remote_leave_ratio),
+                  updated_at = excluded.updated_at
+                ''',
+                  [
+                    _serverKey,
+                    id,
+                    serverSecs ?? 0.0,
+                    serverSeeks ?? 0,
+                    serverMax ?? 0.0,
+                    serverLeave,
+                    now,
+                    serverSecs,
+                    serverSeeks,
+                    serverMax,
+                    serverLeave,
+                  ],
+                );
+                _appliedRemoteActivitySeq[id] = reconcileSeq;
+                if (serverSecs != null) _verifiedRemoteSecsIds.add(id);
+                if (serverSeeks != null) _verifiedRemoteSeeksIds.add(id);
+                reconciled = true;
+                if (!valuesConfirmed) return;
+                final latest = await _readOutbox('progress', entityKey);
+                if (latest == null) return;
+                final remDelta = integer(latest.payload['delta_ms']) ?? 0;
+                final remSeeks = integer(latest.payload['seeks']) ?? 0;
+                final posPushedAt = integer(
+                  latest.payload['ambiguous_position_updated_at'],
+                );
+                final nextPayload = Map<String, dynamic>.from(latest.payload)
+                  ..remove('ambiguous_delta_ms')
+                  ..remove('ambiguous_seeks')
+                  ..remove('ambiguous_base_secs')
+                  ..remove('ambiguous_base_seeks')
+                  ..remove('ambiguous_position_updated_at');
+                if (remDelta == 0 &&
+                    remSeeks == 0 &&
+                    posPushedAt != null &&
+                    posPushedAt == latest.updatedAt) {
+                  // 无剩余增量且续播位置版本未变（已由产生 ambiguous 前的 PUT 推送）：
+                  // 删除整条记录。否则保留记录，交给正常流程推送续播位置与剩余增量，
+                  // 避免误删尚未推送的续播位置检查点。
+                  await _clearOutboxIfUnchanged(
+                    'progress',
+                    entityKey,
+                    latest.updatedAt,
+                    latest.rawPayload,
+                  );
+                } else {
+                  await _upsertOutbox(
+                    'progress',
+                    entityKey,
+                    nextPayload,
+                    latest.updatedAt,
+                  );
+                  _markMutated('progress', entityKey);
+                }
+                clearedAmbiguous = true;
+              });
+              if (reconciled && !_disposed) onWatchStatsChanged?.call();
+              if (clearedAmbiguous) {
+                if (await _readOutbox('progress', entityKey) == null) {
+                  return _WriteOutcome.ok;
+                }
+                continue;
+              }
+              return _WriteOutcome.failed;
+            } catch (_) {
+              return _canWrite(epoch)
+                  ? _WriteOutcome.failed
+                  : _WriteOutcome.cancelled;
+            }
+          }
+          final posMs = integer(payload['position_ms']) ?? 0;
+          final durMs = integer(payload['duration_ms']) ?? 0;
+          final finished = flag(payload['finished']);
+          final ended = flag(payload['ended']);
+          final totalDelta = integer(payload['delta_ms']) ?? 0;
+          final totalSeeks = integer(payload['seeks']) ?? 0;
+          const maxDeltaMs = 86400 * 1000;
+          const maxSeeksPerChunk = 10000;
+          final chunkDelta = totalDelta.clamp(0, maxDeltaMs);
+          final chunkSeeks = totalSeeks.clamp(0, maxSeeksPerChunk);
+          final seconds = finished ? 0.0 : (posMs / 1000).clamp(0.0, 604800.0);
+          final putRes = await _putOutcome(
+            '/api/player/memory',
+            {
+              'position': {'seconds': seconds, 'updated_at': updatedAt},
+            },
+            params: {'video': 'item:$id'},
+            epoch: epoch,
+          );
+          if (putRes != _WriteOutcome.ok) return putRes;
+          if (!_canWrite(epoch)) return _WriteOutcome.cancelled;
+          double? preSendSecs;
+          int? preSendSeeks;
+          if (chunkDelta > 0 || chunkSeeks > 0) {
+            final hasVerifiedSecs = _verifiedRemoteSecsIds.contains(id);
+            final hasVerifiedSeeks = _verifiedRemoteSeeksIds.contains(id);
+            if (hasVerifiedSecs || hasVerifiedSeeks) {
+              final preRow = await db
+                  .customSelect(
+                    'SELECT remote_play_seconds, remote_seek_count FROM asset_watch_stats WHERE server_key=? AND asset_id=?',
+                    variables: [Variable(_serverKey), Variable(id)],
+                  )
+                  .getSingleOrNull();
+              if (hasVerifiedSecs) {
+                preSendSecs = preRow?.read<double>('remote_play_seconds');
+              }
+              if (hasVerifiedSeeks) {
+                preSendSeeks = preRow?.read<int>('remote_seek_count');
+              }
+            }
+            final needSecs = chunkDelta > 0 && preSendSecs == null;
+            final needSeeks = chunkSeeks > 0 && preSendSeeks == null;
+            if (needSecs || needSeeks) {
+              final baseSeq = ++_remoteWatchFetchSeq;
+              try {
+                final item = await api.json('/api/item', {'id': '$id'});
+                if (!_canWrite(epoch)) return _WriteOutcome.cancelled;
+                final serverSecs = _nonNegativeDouble(item['play_seconds']);
+                final serverSeeks = _nonNegativeInt(item['seek_count']);
+                if (needSecs) preSendSecs = serverSecs;
+                if (needSeeks) preSendSeeks = serverSeeks;
+                if (serverSecs != null || serverSeeks != null) {
+                  await db.transaction(() async {
+                    if (!await _isActiveServerTx() ||
+                        _isStaleRemoteActivity(id, baseSeq)) {
+                      return;
+                    }
+                    await db.customStatement(
+                      '''
+                    INSERT INTO asset_watch_stats
+                      (server_key, asset_id, remote_play_seconds, remote_seek_count, updated_at)
+                    VALUES (?,?,?,?,?)
+                    ON CONFLICT(server_key, asset_id) DO UPDATE SET
+                      remote_play_seconds = COALESCE(?, asset_watch_stats.remote_play_seconds),
+                      remote_seek_count = COALESCE(?, asset_watch_stats.remote_seek_count),
+                      updated_at = excluded.updated_at
+                    ''',
+                      [
+                        _serverKey,
+                        id,
+                        serverSecs ?? 0.0,
+                        serverSeeks ?? 0,
+                        db.now,
+                        serverSecs,
+                        serverSeeks,
+                      ],
+                    );
+                    _appliedRemoteActivitySeq[id] = baseSeq;
+                    if (serverSecs != null) _verifiedRemoteSecsIds.add(id);
+                    if (serverSeeks != null) _verifiedRemoteSeeksIds.add(id);
+                  });
+                }
+              } catch (_) {
+                // 发送前取不到所需基线：跳过本次 POST，保留增量待下次重试。
+                // 否则 uncertain 时会产生无基线 ambiguous，无法对账且重发可能重复计数。
+                return _WriteOutcome.failed;
+              }
+            }
+          }
+          final activitySeq = ++_remoteWatchFetchSeq;
+          _inFlightProgressAssetIds.add(id);
+          var reconciledStats = false;
+          try {
+            final (actRes, actResp) = await _postJsonOutcome('/api/activity', {
+              'id': id,
+              'position': (posMs / 1000).clamp(0.0, 604800.0),
+              'duration': (durMs / 1000).clamp(0.0, 604800.0),
+              'delta': chunkDelta / 1000,
+              'ended': ended,
+              'seeks': chunkSeeks,
+            }, epoch: epoch);
+            if (actRes == _WriteOutcome.uncertain ||
+                (actRes == _WriteOutcome.cancelled &&
+                    !_disposed &&
+                    (chunkDelta > 0 || chunkSeeks > 0))) {
+              if (chunkDelta > 0 || chunkSeeks > 0) {
+                await db.transaction(() async {
+                  if (!await _isActiveServerTx()) return;
+                  final latest = await _readOutbox('progress', entityKey);
+                  if (latest == null) return;
+                  final latestDelta = integer(latest.payload['delta_ms']) ?? 0;
+                  final latestSeeks = integer(latest.payload['seeks']) ?? 0;
+                  final prevAmbD =
+                      integer(latest.payload['ambiguous_delta_ms']) ?? 0;
+                  final prevAmbS =
+                      integer(latest.payload['ambiguous_seeks']) ?? 0;
+                  final prevAmbBaseSecs = latest.payload['ambiguous_base_secs'];
+                  final prevAmbBaseSeeks = integer(
+                    latest.payload['ambiguous_base_seeks'],
+                  );
+                  final movedDelta = latestDelta < chunkDelta
+                      ? latestDelta
+                      : chunkDelta;
+                  final movedSeeks = latestSeeks < chunkSeeks
+                      ? latestSeeks
+                      : chunkSeeks;
+                  final baseSecsValue = prevAmbBaseSecs is num
+                      ? prevAmbBaseSecs.toDouble()
+                      : preSendSecs;
+                  final baseSeeksValue = prevAmbBaseSeeks ?? preSendSeeks;
+                  await _upsertOutbox('progress', entityKey, {
+                    ...latest.payload,
+                    'delta_ms': latestDelta - movedDelta,
+                    'seeks': latestSeeks - movedSeeks,
+                    'ambiguous_delta_ms': prevAmbD + movedDelta,
+                    'ambiguous_seeks': prevAmbS + movedSeeks,
+                    'ambiguous_base_secs': ?baseSecsValue,
+                    'ambiguous_base_seeks': ?baseSeeksValue,
+                    // 记录本次 PUT 续播位置所用的 updatedAt，对账确认后据此判断
+                    // 续播位置是否已被推送，避免误删尚未推送的检查点。
+                    'ambiguous_position_updated_at': updatedAt,
+                  }, latest.updatedAt);
+                  _markMutated('progress', entityKey);
+                });
+              }
+              return actRes == _WriteOutcome.cancelled
+                  ? _WriteOutcome.cancelled
+                  : _WriteOutcome.failed;
+            }
+            if (actRes != _WriteOutcome.ok) {
+              return actRes;
+            }
+            await db.transaction(() async {
+              if (!await _isActiveServerTx()) return;
+              final latest = await _readOutbox('progress', entityKey);
+              if (latest == null) return;
+              final latestDelta = integer(latest.payload['delta_ms']) ?? 0;
+              final latestSeeks = integer(latest.payload['seeks']) ?? 0;
+              final latestAmbD =
+                  integer(latest.payload['ambiguous_delta_ms']) ?? 0;
+              final latestAmbS =
+                  integer(latest.payload['ambiguous_seeks']) ?? 0;
+              final nextDelta = latestDelta > chunkDelta
+                  ? latestDelta - chunkDelta
+                  : 0;
+              final nextSeeks = latestSeeks > chunkSeeks
+                  ? latestSeeks - chunkSeeks
+                  : 0;
+              if (latest.updatedAt == updatedAt &&
+                  latest.rawPayload == rawPayload &&
+                  nextDelta == 0 &&
+                  nextSeeks == 0 &&
+                  latestAmbD == 0 &&
+                  latestAmbS == 0) {
+                await _clearOutboxIfUnchanged(
+                  'progress',
+                  entityKey,
+                  updatedAt,
+                  rawPayload,
+                );
+              } else {
+                await _upsertOutbox('progress', entityKey, {
+                  ...latest.payload,
+                  'delta_ms': nextDelta,
+                  'seeks': nextSeeks,
+                }, latest.updatedAt);
+                _markMutated('progress', entityKey);
+              }
+              final serverSecs = _nonNegativeDouble(actResp?['play_seconds']);
+              final serverSeeks = _nonNegativeInt(actResp?['seek_count']);
+              final serverMax = _ratioDouble(actResp?['max_reached']);
+              final serverLeave = _ratioDouble(actResp?['leave_ratio']);
+              if (!_isStaleRemoteActivity(id, activitySeq) &&
+                  (serverSecs != null ||
+                      serverSeeks != null ||
+                      serverMax != null ||
+                      serverLeave != null)) {
+                final now = db.now;
+                await db.customStatement(
+                  '''
+                INSERT INTO asset_watch_stats
+                  (server_key, asset_id, remote_play_seconds, remote_seek_count,
+                   remote_max_reached, remote_leave_ratio, duration_seconds, last_played_at, updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(server_key, asset_id) DO UPDATE SET
+                  remote_play_seconds = COALESCE(?, asset_watch_stats.remote_play_seconds),
+                  remote_seek_count = COALESCE(?, asset_watch_stats.remote_seek_count),
+                  remote_max_reached = COALESCE(?, asset_watch_stats.remote_max_reached),
+                  remote_leave_ratio = COALESCE(?, asset_watch_stats.remote_leave_ratio),
+                  duration_seconds = CASE
+                    WHEN excluded.duration_seconds > 0 THEN excluded.duration_seconds
+                    ELSE asset_watch_stats.duration_seconds
+                  END,
+                  updated_at = excluded.updated_at
+                ''',
+                  [
+                    _serverKey,
+                    id,
+                    serverSecs ?? 0.0,
+                    serverSeeks ?? 0,
+                    serverMax ?? 0.0,
+                    serverLeave,
+                    durMs > 0 ? durMs / 1000.0 : 0.0,
+                    now,
+                    now,
+                    serverSecs,
+                    serverSeeks,
+                    serverMax,
+                    serverLeave,
+                  ],
+                );
+                _appliedRemoteActivitySeq[id] = activitySeq;
+                if (serverSecs != null) _verifiedRemoteSecsIds.add(id);
+                if (serverSeeks != null) _verifiedRemoteSeeksIds.add(id);
+                reconciledStats = true;
+              }
+            });
+          } finally {
+            _inFlightProgressAssetIds.remove(id);
+          }
+          if (reconciledStats && !_disposed) onWatchStatsChanged?.call();
+          if (await _readOutbox(domain, entityKey) == null) {
+            return _WriteOutcome.ok;
+          }
+          continue;
+        }
+        late final _WriteOutcome outcome;
+        if (domain == 'watched') {
+          final id = int.tryParse(entityKey);
+          outcome = id == null
+              ? _WriteOutcome.ok
+              : await _ensureServerWatched(
+                  id,
+                  flag(payload['watched']),
+                  epoch: epoch,
+                );
+        } else if (domain == 'later') {
+          final id = int.tryParse(entityKey);
+          outcome = id == null
+              ? _WriteOutcome.ok
+              : await _ensureServerLater(
+                  id,
+                  flag(payload['saved']),
+                  epoch: epoch,
+                );
+        } else if (domain == 'want') {
+          final code = string(payload['code']).isNotEmpty
+              ? string(payload['code'])
+              : entityKey;
+          outcome = await _ensureServerWant(
+            entityKey,
+            code,
+            flag(payload['saved']),
+            epoch: epoch,
+          );
+        } else {
+          outcome = _WriteOutcome.ok;
+        }
+        if (outcome != _WriteOutcome.ok) return outcome;
+        await _clearOutboxIfUnchanged(domain, entityKey, updatedAt, rawPayload);
         if (await _readOutbox(domain, entityKey) == null) {
           return _WriteOutcome.ok;
         }
-        continue;
       }
-      late final _WriteOutcome outcome;
-      if (domain == 'watched') {
-        final id = int.tryParse(entityKey);
-        outcome = id == null
-            ? _WriteOutcome.ok
-            : await _ensureServerWatched(
-                id,
-                flag(payload['watched']),
-                epoch: epoch,
-              );
-      } else if (domain == 'later') {
-        final id = int.tryParse(entityKey);
-        outcome = id == null
-            ? _WriteOutcome.ok
-            : await _ensureServerLater(
-                id,
-                flag(payload['saved']),
-                epoch: epoch,
-              );
-      } else if (domain == 'want') {
-        final code = string(payload['code']).isNotEmpty
-            ? string(payload['code'])
-            : entityKey;
-        outcome = await _ensureServerWant(
-          entityKey,
-          code,
-          flag(payload['saved']),
-          epoch: epoch,
-        );
-      } else {
-        outcome = _WriteOutcome.ok;
-      }
-      if (outcome != _WriteOutcome.ok) return outcome;
-      await _clearOutboxIfUnchanged(domain, entityKey, updatedAt, rawPayload);
-      if (await _readOutbox(domain, entityKey) == null) {
-        return _WriteOutcome.ok;
-      }
-    }
-    return await _readOutbox(domain, entityKey) == null
-        ? _WriteOutcome.ok
-        : _WriteOutcome.pending;
-  });
+      return await _readOutbox(domain, entityKey) == null
+          ? _WriteOutcome.ok
+          : _WriteOutcome.pending;
+    });
+  }
 
   Future<void> _mirrorCatalogSeen(List<Json> rows, int startRev) async {
+    if (_disposed) return;
     final candidates = <int, int>{};
     for (final row in rows) {
       final id = row['id'];
@@ -1827,6 +3084,7 @@ class Repository {
     if (candidates.isEmpty) return;
     var changed = false;
     await db.transaction(() async {
+      if (!await _isActiveServerTx()) return;
       final pendingWatched = await _pendingOutboxKeys('watched');
       final existingRows = await db
           .customSelect(
@@ -1866,12 +3124,118 @@ class Repository {
     Asset asset,
     Json data,
     int startRev,
+    int fetchSeq,
   ) async {
+    if (_disposed) return;
     final key = '$id';
     var watchedChanged = false;
     var savedChanged = false;
     var climaxChanged = false;
+    var watchStatsChanged = false;
     await db.transaction(() async {
+      if (!await _isActiveServerTx()) return;
+      final remotePlays = _nonNegativeInt(data['play_count']);
+      final remoteSecs = _nonNegativeDouble(data['play_seconds']);
+      final remoteSeeks = _nonNegativeInt(data['seek_count']);
+      final remoteMax = _ratioDouble(data['max_reached']);
+      final remoteLeave = _ratioDouble(data['leave_ratio']);
+      final acceptPlay =
+          remotePlays != null &&
+          !_isStaleRemotePlay(id, fetchSeq) &&
+          !_mutatedSince('play', key, startRev) &&
+          await _readOutbox('play', key) == null;
+      final acceptAct =
+          (remoteSecs != null ||
+              remoteSeeks != null ||
+              remoteMax != null ||
+              remoteLeave != null) &&
+          !_isStaleRemoteActivity(id, fetchSeq) &&
+          !_mutatedSince('progress', key, startRev) &&
+          await _readOutbox('progress', key) == null;
+      if (acceptPlay || acceptAct) {
+        final existing = await db
+            .customSelect(
+              '''
+              SELECT remote_play_count, remote_play_seconds, remote_seek_count,
+                     remote_max_reached, remote_leave_ratio, duration_seconds
+              FROM asset_watch_stats WHERE server_key=? AND asset_id=?
+              ''',
+              variables: [Variable(_serverKey), Variable(id)],
+            )
+            .getSingleOrNull();
+        final curRemotePlays = existing?.read<int>('remote_play_count') ?? 0;
+        final curRemoteSecs =
+            existing?.read<double>('remote_play_seconds') ?? 0.0;
+        final curRemoteSeeks = existing?.read<int>('remote_seek_count') ?? 0;
+        final curRemoteMax =
+            existing?.read<double>('remote_max_reached') ?? 0.0;
+        final curRemoteLeave = existing?.readNullable<double>(
+          'remote_leave_ratio',
+        );
+        final nextPlays = acceptPlay ? remotePlays : curRemotePlays;
+        final nextSecs = (acceptAct && remoteSecs != null)
+            ? remoteSecs
+            : curRemoteSecs;
+        final nextSeeks = (acceptAct && remoteSeeks != null)
+            ? remoteSeeks
+            : curRemoteSeeks;
+        final nextMax = (acceptAct && remoteMax != null)
+            ? remoteMax
+            : curRemoteMax;
+        final nextLeave = (acceptAct && remoteLeave != null)
+            ? remoteLeave
+            : curRemoteLeave;
+        final assetDur = (asset.duration ?? 0).toDouble();
+        final hasValue =
+            nextPlays > 0 || nextSecs > 0 || nextSeeks > 0 || nextMax > 0;
+        final diff =
+            nextPlays != curRemotePlays ||
+            (nextSecs - curRemoteSecs).abs() >= 0.001 ||
+            nextSeeks != curRemoteSeeks ||
+            (nextMax - curRemoteMax).abs() >= 0.005 ||
+            nextLeave != curRemoteLeave;
+        if (acceptPlay) _appliedRemotePlaySeq[id] = fetchSeq;
+        if (acceptAct) _appliedRemoteActivitySeq[id] = fetchSeq;
+        if (diff && (hasValue || existing != null)) {
+          final now = db.now;
+          await db.customStatement(
+            '''
+            INSERT INTO asset_watch_stats
+              (server_key, asset_id, remote_play_count, remote_play_seconds, remote_seek_count,
+               remote_max_reached, remote_leave_ratio, duration_seconds, updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(server_key, asset_id) DO UPDATE SET
+              remote_play_count = excluded.remote_play_count,
+              remote_play_seconds = excluded.remote_play_seconds,
+              remote_seek_count = excluded.remote_seek_count,
+              remote_max_reached = excluded.remote_max_reached,
+              remote_leave_ratio = excluded.remote_leave_ratio,
+              duration_seconds = CASE
+                WHEN excluded.duration_seconds > 0 THEN excluded.duration_seconds
+                ELSE asset_watch_stats.duration_seconds
+              END,
+              updated_at = excluded.updated_at
+            ''',
+            [
+              _serverKey,
+              id,
+              nextPlays,
+              nextSecs,
+              nextSeeks,
+              nextMax,
+              nextLeave,
+              assetDur > 0 ? assetDur : 0.0,
+              now,
+            ],
+          );
+          if (acceptAct && remoteSecs != null) _verifiedRemoteSecsIds.add(id);
+          if (acceptAct && remoteSeeks != null) _verifiedRemoteSeeksIds.add(id);
+          watchStatsChanged = true;
+        } else if (existing != null) {
+          if (acceptAct && remoteSecs != null) _verifiedRemoteSecsIds.add(id);
+          if (acceptAct && remoteSeeks != null) _verifiedRemoteSeeksIds.add(id);
+        }
+      }
       if (data.containsKey('o_count') &&
           !_mutatedSince('o', key, startRev) &&
           await _readOutbox('o', key) == null) {
@@ -1948,6 +3312,9 @@ class Repository {
     if (climaxChanged) {
       onClimaxChanged?.call();
     }
+    if (watchStatsChanged) {
+      onWatchStatsChanged?.call();
+    }
   }
 
   Future<({List<Json> matched, Set<int> explicitAbsentIds, bool truncated})>
@@ -2010,9 +3377,13 @@ class Repository {
     );
   }
 
-  Future<void> _cacheLibraryRows(List<Json> rows) async {
-    if (rows.isEmpty) return;
+  Future<void> _cacheLibraryRows(List<Json> rows, {int? epoch}) async {
+    if (_disposed || rows.isEmpty) return;
+    if (epoch != null && !_canWrite(epoch)) return;
     await db.transaction(() async {
+      if (!await _isActiveServerTx() || (epoch != null && !_canWrite(epoch))) {
+        return;
+      }
       for (final row in rows) {
         if (row['id'] is! int) continue;
         final item = Asset.fromJson(row);
@@ -2038,13 +3409,15 @@ class Repository {
   }
 
   Future<int> pullSaved(String kind) async {
-    if (!await isSyncEnabled()) return 0;
+    if (_disposed || !await isSyncEnabled()) return 0;
     final startRev = _localRev;
     try {
       if (kind == 'want') {
         final data = await api.json('/api/wants');
+        if (_disposed) return 0;
         var pulled = 0;
         await db.transaction(() async {
+          if (!await _isActiveServerTx()) return;
           final pending = await _pendingOutboxKeys('want');
           final local = await savedKeys('want');
           final localNorm = {for (final k in local) k.trim().toUpperCase()};
@@ -2068,15 +3441,17 @@ class Repository {
             }
           }
         });
-        if (pulled > 0) onSavedChanged?.call();
+        if (pulled > 0 && !_disposed) onSavedChanged?.call();
         return pulled;
       }
       if (kind == 'later') {
         final fetched = await _fetchAllStateItems('later');
+        if (_disposed) return 0;
         final rows = fetched.matched;
         await _cacheLibraryRows(rows);
         var pulled = 0;
         await db.transaction(() async {
+          if (!await _isActiveServerTx()) return;
           final pending = await _pendingOutboxKeys('later');
           final local = await savedKeys('later');
           for (final row in rows) {
@@ -2097,7 +3472,7 @@ class Repository {
             }
           }
         });
-        if (pulled > 0) onSavedChanged?.call();
+        if (pulled > 0 && !_disposed) onSavedChanged?.call();
         return pulled;
       }
     } catch (_) {
@@ -2152,6 +3527,7 @@ class Repository {
         pushedProgress = 0,
         pulledClimax = 0,
         pushedClimax = 0,
+        pulledWatchStats = 0,
         pushedPlays = 0,
         failedWrites = 0;
     var reconciledLater = false,
@@ -2219,6 +3595,7 @@ class Repository {
       final remoteWantCodes = <String>{};
       var localWantMap = <String, String>{};
       await db.transaction(() async {
+        if (!await _isActiveServerTx() || !_canWrite(epoch)) return;
         final pendingWants = await _pendingOutboxKeys('want');
         final localWantRows = await db
             .customSelect(
@@ -2289,10 +3666,11 @@ class Repository {
       final laterFetched = await _fetchAllStateItems('later', epoch: epoch);
       final remoteLaterRows = laterFetched.matched;
       if (!_canWrite(epoch)) throw const PeachFailure('Peach 同步已关闭');
-      await _cacheLibraryRows(remoteLaterRows);
+      await _cacheLibraryRows(remoteLaterRows, epoch: epoch);
       final remoteLaterIds = <int>{};
       var localLaterKeys = <String>{};
       await db.transaction(() async {
+        if (!await _isActiveServerTx() || !_canWrite(epoch)) return;
         final pendingLater = await _pendingOutboxKeys('later');
         localLaterKeys = await savedKeys('later');
         for (final row in remoteLaterRows) {
@@ -2364,10 +3742,11 @@ class Repository {
       final seenFetched = await _fetchAllStateItems('seen', epoch: epoch);
       final remoteSeenRows = seenFetched.matched;
       if (!_canWrite(epoch)) throw const PeachFailure('Peach 同步已关闭');
-      await _cacheLibraryRows(remoteSeenRows);
+      await _cacheLibraryRows(remoteSeenRows, epoch: epoch);
       final remoteSeenIds = <int>{};
       var localWatchedIds = <int>{};
       await db.transaction(() async {
+        if (!await _isActiveServerTx() || !_canWrite(epoch)) return;
         final pendingWatched = await _pendingOutboxKeys('watched');
         final existingRows = await db
             .customSelect(
@@ -2462,6 +3841,7 @@ class Repository {
       }
       var localClimaxMap = <int, ({int count, int updatedAt})>{};
       await db.transaction(() async {
+        if (!await _isActiveServerTx() || !_canWrite(epoch)) return;
         final pendingClimax = await _pendingOutboxKeys('o');
         final existingRows = await db
             .customSelect(
@@ -2545,7 +3925,9 @@ class Repository {
             if (serverO == null) continue;
             final clamped = serverO.clamp(0, 1 << 30);
             await db.transaction(() async {
-              if (_mutatedSince('o', key, climaxStartRev) ||
+              if (!await _isActiveServerTx() ||
+                  !_canWrite(epoch) ||
+                  _mutatedSince('o', key, climaxStartRev) ||
                   await _readOutbox('o', key) != null) {
                 return;
               }
@@ -2587,7 +3969,11 @@ class Repository {
             final diff = liveCount - serverO.clamp(0, 1 << 30);
             if (diff <= 0) return _WriteOutcome.ok;
             await db.transaction(() async {
-              if (await _readOutbox('o', key) != null) return;
+              if (!await _isActiveServerTx() ||
+                  !_canWrite(epoch) ||
+                  await _readOutbox('o', key) != null) {
+                return;
+              }
               await _upsertOutbox('o', key, {'delta': diff}, db.now);
               _markMutated('o', key);
             });
@@ -2636,7 +4022,9 @@ class Repository {
         final key = '$id';
         var applied = false;
         await db.transaction(() async {
-          if (_mutatedSince('progress', key, progressStartRev) ||
+          if (!await _isActiveServerTx() ||
+              !_canWrite(epoch) ||
+              _mutatedSince('progress', key, progressStartRev) ||
               _mutatedSince('watched', key, progressStartRev) ||
               await _readOutbox('progress', key) != null ||
               await _readOutbox('watched', key) != null) {
@@ -2667,10 +4055,16 @@ class Repository {
             ''',
             [id, r.positionMs, r.durationMs, remoteTs],
           );
+          final cleanTitle = r.asset.title.trim();
+          if (cleanTitle.isNotEmpty) {
+            await db.customStatement(
+              'INSERT OR REPLACE INTO play_titles VALUES (?,?)',
+              [id, cleanTitle],
+            );
+          }
           applied = true;
         });
         if (applied) {
-          await db.recordPlay(id, r.positionMs, r.asset.title);
           pulledProgress++;
         }
       }
@@ -2698,17 +4092,10 @@ class Repository {
           if (remote != null && remote.updatedAt >= localUpdatedAt) {
             return _WriteOutcome.cancelled;
           }
-          final durRow = await db
-              .customSelect(
-                'SELECT duration_ms FROM playback_progress WHERE asset_id=?',
-                variables: [Variable(id)],
-              )
-              .getSingleOrNull();
-          final durMs = durRow?.read<int>('duration_ms') ?? 0;
           final seconds = live.finished
               ? 0.0
               : (live.positionMs / 1000).clamp(0.0, 604800.0);
-          final putRes = await _putOutcome(
+          return _putOutcome(
             '/api/player/memory',
             {
               'position': {'seconds': seconds, 'updated_at': localUpdatedAt},
@@ -2716,15 +4103,6 @@ class Repository {
             params: {'video': 'item:$id'},
             epoch: epoch,
           );
-          if (putRes != _WriteOutcome.ok) return putRes;
-          return _postOutcome('/api/activity', {
-            'id': id,
-            'position': (live.positionMs / 1000).clamp(0.0, 604800.0),
-            'duration': (durMs / 1000).clamp(0.0, 604800.0),
-            'delta': 0.0,
-            'ended': live.finished,
-            'seeks': 0,
-          }, epoch: epoch);
         });
         if (outcome == _WriteOutcome.ok) {
           pushedProgress++;
@@ -2733,11 +4111,178 @@ class Repository {
         }
       }
 
+      // Phase 6: Pull authoritative real watch stats snapshot from /api/stats (best-effort).
+      final statsStartRev = _localRev;
+      final statsFetchSeq = ++_remoteWatchFetchSeq;
+      Json? remoteStats;
+      try {
+        remoteStats = await api.json('/api/stats');
+      } catch (_) {
+        // Older servers or partial mocks without /api/stats must not block sync.
+      }
+      if (!_canWrite(epoch)) {
+        throw const PeachFailure('Peach 同步已关闭');
+      }
+      if (remoteStats != null && remoteStats.isNotEmpty) {
+        final recentStatsRows = objects(remoteStats['recent']);
+        final libraryRecentRows = [
+          for (final row in recentStatsRows)
+            if (row['id'] is int &&
+                (string(row['kind']).isEmpty ||
+                    string(row['kind']) == 'library'))
+              row,
+        ];
+        if (libraryRecentRows.isNotEmpty) {
+          await _cacheLibraryRows(libraryRecentRows, epoch: epoch);
+        }
+        await db.transaction(() async {
+          if (!await _isActiveServerTx() || !_canWrite(epoch)) return;
+          final pendingProgress = await _pendingOutboxKeys('progress');
+          final pendingPlays = await _pendingOutboxKeys('play');
+          for (final row in libraryRecentRows) {
+            final id = row['id'] as int;
+            final key = '$id';
+            final remoteSecs = _nonNegativeDouble(row['play_seconds']);
+            final remoteMax = _ratioDouble(row['max_reached']);
+            final remoteLeave = _ratioDouble(row['leave_ratio']);
+            final remoteDur = _nonNegativeDouble(row['duration']) ?? 0.0;
+            final remoteLastMs = safeUnixSecondsToMs(row['last_played']) ?? 0;
+            final remotePlays = _nonNegativeInt(row['play_count']);
+            final remoteSeeks = _nonNegativeInt(row['seek_count']);
+            final acceptPlay =
+                remotePlays != null &&
+                !_isStaleRemotePlay(id, statsFetchSeq) &&
+                !pendingPlays.contains(key) &&
+                !_mutatedSince('play', key, statsStartRev);
+            final acceptAct =
+                (remoteSecs != null ||
+                    remoteSeeks != null ||
+                    remoteMax != null ||
+                    remoteLeave != null ||
+                    remoteLastMs > 0) &&
+                !_isStaleRemoteActivity(id, statsFetchSeq) &&
+                !pendingProgress.contains(key) &&
+                !_mutatedSince('progress', key, statsStartRev);
+            if (!acceptPlay && !acceptAct) continue;
+            final existing = await db
+                .customSelect(
+                  '''
+                  SELECT remote_play_count, remote_play_seconds, remote_seek_count,
+                         remote_max_reached, remote_leave_ratio, duration_seconds, last_played_at
+                  FROM asset_watch_stats WHERE server_key=? AND asset_id=?
+                  ''',
+                  variables: [Variable(_serverKey), Variable(id)],
+                )
+                .getSingleOrNull();
+            final curRemotePlays =
+                existing?.read<int>('remote_play_count') ?? 0;
+            final curRemoteSecs =
+                existing?.read<double>('remote_play_seconds') ?? 0.0;
+            final curRemoteSeeks =
+                existing?.read<int>('remote_seek_count') ?? 0;
+            final curRemoteMax =
+                existing?.read<double>('remote_max_reached') ?? 0.0;
+            final curRemoteLeave = existing?.readNullable<double>(
+              'remote_leave_ratio',
+            );
+            final curLast = existing?.read<int>('last_played_at') ?? 0;
+            final nextPlays = acceptPlay ? remotePlays : curRemotePlays;
+            final nextSecs = (acceptAct && remoteSecs != null)
+                ? remoteSecs
+                : curRemoteSecs;
+            final nextSeeks = (acceptAct && remoteSeeks != null)
+                ? remoteSeeks
+                : curRemoteSeeks;
+            final nextMax = (acceptAct && remoteMax != null)
+                ? remoteMax
+                : curRemoteMax;
+            final nextLeave = (acceptAct && remoteLeave != null)
+                ? remoteLeave
+                : curRemoteLeave;
+            final nextLast = (acceptAct && remoteLastMs > curLast)
+                ? remoteLastMs
+                : curLast;
+            if (acceptPlay) _appliedRemotePlaySeq[id] = statsFetchSeq;
+            if (acceptAct) _appliedRemoteActivitySeq[id] = statsFetchSeq;
+            final changed =
+                existing == null ||
+                nextPlays != curRemotePlays ||
+                (nextSecs - curRemoteSecs).abs() >= 0.001 ||
+                nextSeeks != curRemoteSeeks ||
+                (nextMax - curRemoteMax).abs() >= 0.005 ||
+                nextLast != curLast;
+            if (changed) {
+              final now = db.now;
+              await db.customStatement(
+                '''
+                INSERT INTO asset_watch_stats
+                  (server_key, asset_id, remote_play_count, remote_play_seconds, remote_seek_count,
+                   remote_max_reached, remote_leave_ratio, duration_seconds, last_played_at, updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(server_key, asset_id) DO UPDATE SET
+                  remote_play_count = excluded.remote_play_count,
+                  remote_play_seconds = excluded.remote_play_seconds,
+                  remote_seek_count = excluded.remote_seek_count,
+                  remote_max_reached = excluded.remote_max_reached,
+                  remote_leave_ratio = excluded.remote_leave_ratio,
+                  duration_seconds = CASE
+                    WHEN excluded.duration_seconds > 0 THEN excluded.duration_seconds
+                    ELSE asset_watch_stats.duration_seconds
+                  END,
+                  last_played_at = MAX(asset_watch_stats.last_played_at, excluded.last_played_at),
+                  updated_at = excluded.updated_at
+                ''',
+                [
+                  _serverKey,
+                  id,
+                  nextPlays,
+                  nextSecs,
+                  nextSeeks,
+                  nextMax,
+                  nextLeave,
+                  remoteDur > 0 ? remoteDur : 0.0,
+                  nextLast,
+                  now,
+                ],
+              );
+              if (acceptAct && remoteSecs != null) {
+                _verifiedRemoteSecsIds.add(id);
+              }
+              if (acceptAct && remoteSeeks != null) {
+                _verifiedRemoteSeeksIds.add(id);
+              }
+              pulledWatchStats++;
+            } else {
+              if (acceptAct && remoteSecs != null) {
+                _verifiedRemoteSecsIds.add(id);
+              }
+              if (acceptAct && remoteSeeks != null) {
+                _verifiedRemoteSeeksIds.add(id);
+              }
+            }
+          }
+          final snapshot = <String, dynamic>{
+            if (remoteStats!['consumption'] is Map)
+              'consumption': remoteStats['consumption'],
+            if (remoteStats['recent'] is List) 'recent': remoteStats['recent'],
+            if (remoteStats['replays'] is List)
+              'replays': remoteStats['replays'],
+            if (remoteStats['play_activity'] is Map)
+              'play_activity': remoteStats['play_activity'],
+            'synced_at': db.now,
+          };
+          if (snapshot.length > 1) {
+            await db.setSetting(_watchStatsCacheKey, jsonEncode(snapshot));
+          }
+        });
+      }
+
       if (!_canWrite(epoch)) {
         throw const PeachFailure('Peach 同步已关闭');
       }
       if (!_serverReadOnly && failedWrites == 0) {
         await db.transaction(() async {
+          if (!await _isActiveServerTx() || !_canWrite(epoch)) return;
           final countRow = await db
               .customSelect('SELECT COUNT(*) AS n FROM sync_outbox')
               .getSingle();
@@ -2757,6 +4302,7 @@ class Repository {
         pushedProgress: pushedProgress,
         pulledClimax: pulledClimax,
         pushedClimax: pushedClimax,
+        pulledWatchStats: pulledWatchStats,
         pushedPlays: pushedPlays,
         failedWrites: failedWrites,
         readOnly: _serverReadOnly,
@@ -2768,6 +4314,7 @@ class Repository {
               pulledWatched +
               pulledProgress +
               pulledClimax +
+              pulledWatchStats +
               pushedWants +
               pushedLater +
               pushedWatched +
@@ -2788,20 +4335,26 @@ class Repository {
         pushedProgress: pushedProgress,
         pulledClimax: pulledClimax,
         pushedClimax: pushedClimax,
+        pulledWatchStats: pulledWatchStats,
         pushedPlays: pushedPlays,
         failedWrites: failedWrites + 1,
         readOnly: _serverReadOnly,
       );
     } finally {
-      progressVersion++;
-      if (pulledWatched > 0 || pulledProgress > 0 || reconciledWatched) {
-        onWatchedChanged?.call();
-      }
-      if (pulledWants > 0 || pulledLater > 0 || reconciledLater) {
-        onSavedChanged?.call();
-      }
-      if (pulledClimax > 0 || reconciledClimax) {
-        onClimaxChanged?.call();
+      if (!_disposed) {
+        progressVersion++;
+        if (pulledWatched > 0 || pulledProgress > 0 || reconciledWatched) {
+          onWatchedChanged?.call();
+        }
+        if (pulledWants > 0 || pulledLater > 0 || reconciledLater) {
+          onSavedChanged?.call();
+        }
+        if (pulledClimax > 0 || reconciledClimax) {
+          onClimaxChanged?.call();
+        }
+        if (pulledWatchStats > 0 || pushedProgress > 0 || pushedPlays > 0) {
+          onWatchStatsChanged?.call();
+        }
       }
     }
   }

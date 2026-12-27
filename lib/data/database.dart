@@ -16,7 +16,7 @@ class PeachDatabase extends GeneratedDatabase {
       );
 
   @override
-  int get schemaVersion => 6;
+  int get schemaVersion => 7;
   @override
   Iterable<TableInfo<Table, Object?>> get allTables => const [];
   @override
@@ -50,6 +50,53 @@ class PeachDatabase extends GeneratedDatabase {
   static const sixthSchema = [
     'CREATE TABLE IF NOT EXISTS asset_climax (asset_id INTEGER PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)',
   ];
+  static const seventhSchema = [
+    '''
+    CREATE TABLE IF NOT EXISTS asset_watch_stats (
+      server_key TEXT NOT NULL,
+      asset_id INTEGER NOT NULL,
+      remote_play_count INTEGER NOT NULL DEFAULT 0,
+      remote_play_seconds REAL NOT NULL DEFAULT 0,
+      remote_seek_count INTEGER NOT NULL DEFAULT 0,
+      remote_max_reached REAL NOT NULL DEFAULT 0,
+      remote_leave_ratio REAL,
+      local_play_count INTEGER NOT NULL DEFAULT 0,
+      local_play_seconds REAL NOT NULL DEFAULT 0,
+      local_seek_count INTEGER NOT NULL DEFAULT 0,
+      local_max_reached REAL NOT NULL DEFAULT 0,
+      local_leave_ratio REAL,
+      duration_seconds REAL NOT NULL DEFAULT 0,
+      last_played_at INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (server_key, asset_id)
+    )
+    ''',
+  ];
+  static const seventhBackfill = [
+    '''
+    INSERT OR IGNORE INTO asset_watch_stats
+      (server_key, asset_id, remote_play_count, remote_play_seconds, remote_seek_count, remote_max_reached, remote_leave_ratio,
+       local_play_count, local_play_seconds, local_seek_count, local_max_reached, local_leave_ratio,
+       duration_seconds, last_played_at, updated_at)
+    SELECT
+      COALESCE((SELECT host || ':' || port FROM server_config WHERE id=1), ''),
+      asset_id,
+      0, 0, 0, 0, NULL,
+      0, 0, 0,
+      CASE
+        WHEN duration_ms > 0 THEN MIN(1.0, MAX(0.0, CAST(position_ms AS REAL) / duration_ms))
+        ELSE 0.0
+      END,
+      CASE
+        WHEN duration_ms > 0 THEN MIN(1.0, MAX(0.0, CAST(position_ms AS REAL) / duration_ms))
+        ELSE NULL
+      END,
+      CASE WHEN duration_ms > 0 THEN CAST(duration_ms AS REAL) / 1000.0 ELSE 0.0 END,
+      updated_at,
+      updated_at
+    FROM playback_progress
+    ''',
+  ];
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -64,6 +111,7 @@ class PeachDatabase extends GeneratedDatabase {
         ...fourthSchema,
         ...fifthSchema,
         ...sixthSchema,
+        ...seventhSchema,
       ]) {
         await customStatement(sql);
       }
@@ -87,6 +135,11 @@ class PeachDatabase extends GeneratedDatabase {
       }
       if (from < 6 && to >= 6) {
         for (final sql in sixthSchema) {
+          await customStatement(sql);
+        }
+      }
+      if (from < 7 && to >= 7) {
+        for (final sql in [...seventhSchema, ...seventhBackfill]) {
           await customStatement(sql);
         }
       }

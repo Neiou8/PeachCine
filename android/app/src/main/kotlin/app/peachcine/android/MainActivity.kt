@@ -279,6 +279,7 @@ class MainActivity : FlutterFragmentActivity() {
     private fun publish() {
         val active = player ?: return
         sink?.success(mapOf(
+            "mediaGeneration" to mediaGeneration,
             "position" to active.currentPosition,
             "responseMs" to PlaybackService.current?.startup?.firstResponse?.get()?.takeIf { it >= 0 },
             "firstFrameMs" to PlaybackService.current?.startup?.firstFrame,
@@ -367,6 +368,8 @@ class MainActivity : FlutterFragmentActivity() {
                     active.setMediaItem(item, call.argument<Number>("startPositionMs")?.toLong() ?: 0L)
                     active.playWhenReady = autoPlay
                     active.prepare()
+                    result.success(mediaGeneration)
+                    return
                 }
                 "play" -> active?.play()
                 "pause" -> active?.pause()

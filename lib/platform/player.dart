@@ -98,6 +98,9 @@ class _PlayerState extends ConsumerState<PlayerPage>
   int _companionGen = 0;
   List<Asset> relatedItems = const [];
   final _watchClock = Stopwatch();
+  int _pendingSeeks = 0;
+  int _mediaGeneration = -1;
+  String? _assetCode;
   static String? _cachedDecodeCapabilities;
   int? get _targetAssetId => widget.follow ? widget.assetId : widget.id;
   DateTime? _lastRemoteSyncAt;
@@ -178,7 +181,11 @@ class _PlayerState extends ConsumerState<PlayerPage>
     await _refreshCompanionLocal();
     if (!mounted || exiting) return;
     try {
-      await repo.detail(aid);
+      final result = await repo.detail(aid);
+      final code = result.detail.asset.code?.trim();
+      if (code != null && code.isNotEmpty) {
+        _assetCode = code;
+      }
       await _refreshCompanionLocal();
     } catch (_) {}
     if (!mounted || exiting) return;
@@ -462,6 +469,8 @@ class _PlayerState extends ConsumerState<PlayerPage>
       }
       startupPosition = initial;
       Map<String, String>? initialSubtitle;
+      Map<String, String>? initialSubtitlePayload;
+      var restoredOffsetMs = 0;
       loadedSubtitles.clear();
       appliedSubtitleOffsets.clear();
       if (!widget.follow) {
@@ -470,11 +479,26 @@ class _PlayerState extends ConsumerState<PlayerPage>
             ? null
             : await repo.cachedSubtitle(widget.id, selectedSubtitle!);
         if (initialSubtitle != null) {
-          loadedSubtitles[initialSubtitle['id']!] = initialSubtitle;
-          appliedSubtitleOffsets[initialSubtitle['id']!] = 0;
+          final subId = initialSubtitle['id']!;
+          restoredOffsetMs = await _loadSavedSubtitleOffset(subId);
+          loadedSubtitles[subId] = initialSubtitle;
+          appliedSubtitleOffsets[subId] = restoredOffsetMs;
+          initialSubtitlePayload = restoredOffsetMs == 0
+              ? initialSubtitle
+              : {
+                  'id': subId,
+                  'name': initialSubtitle['name']!,
+                  'text': shiftWebVtt(
+                    initialSubtitle['text']!,
+                    restoredOffsetMs / 1000.0,
+                  ),
+                };
         }
       }
       if (!mounted || exiting || !identical(_owner, this)) return;
+      if (subtitleOffsetMs != restoredOffsetMs) {
+        setState(() => subtitleOffsetMs = restoredOffsetMs);
+      }
       await _channel.invokeMethod<void>('initializePlayer', {
         'origin': repo.api.server.origin.toString(),
         'token': repo.api.playbackHeaders['X-Token'],
@@ -495,7 +519,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
               })
             : overridePath ?? plan!.path,
         initial,
-        initialSubtitle: initialSubtitle,
+        initialSubtitle: initialSubtitlePayload,
         autoPlay: autoPlay,
       );
       _pendingSetMedia = setMediaFuture;
@@ -598,7 +622,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
     int initial, {
     Map<String, String>? initialSubtitle,
     bool autoPlay = true,
-  }) {
+  }) async {
     final hls =
         path.contains('.m3u8') || path == plan?.path && plan?.protocol == 'hls';
     protocol = hls
@@ -606,7 +630,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
         : widget.follow
         ? '关注视频'
         : 'Range';
-    return _channel.invokeMethod<void>('setMedia', {
+    final generation = await _channel.invokeMethod<int>('setMedia', {
       'url': repo.api.server.resolve(path).toString(),
       'title': widget.title,
       'hls': hls,
@@ -615,10 +639,25 @@ class _PlayerState extends ConsumerState<PlayerPage>
       'subtitlesOff': selectedSubtitle == 'off',
       'subtitle': ?initialSubtitle,
     });
+    if (generation != null) _mediaGeneration = generation;
   }
 
   void _onEvent(dynamic message) {
-    if (!mounted || exiting || !ready || message is! Map) return;
+    if (!mounted ||
+        exiting ||
+        !ready ||
+        !identical(_owner, this) ||
+        message is! Map) {
+      return;
+    }
+    // 丢弃旧媒体的迟到事件：全局事件流可能混入上一部作品尚未消费完的事件，
+    // 仅当已拿到本媒体代次后才严格校验，避免首个事件在代次回填前被误丢。
+    final eventGeneration = integer(message['mediaGeneration']);
+    if (eventGeneration != null &&
+        _mediaGeneration >= 0 &&
+        eventGeneration != _mediaGeneration) {
+      return;
+    }
     final wasEnded = ended;
     final wasDisplayPlaying = displayPlaying;
     final start = prepareMs ?? 0;
@@ -748,12 +787,16 @@ class _PlayerState extends ConsumerState<PlayerPage>
     _cancelUpNext(dismissed: true);
     final request = ++seekRequest;
     final value = target.clamp(0, duration);
+    final isMeaningfulSeek = (value - position).abs() >= 1000;
     setState(() => pendingSeek = value);
     try {
       await _channel.invokeMethod<void>('seekTo', {
         'position': value,
         'request': request,
       });
+      if (isMeaningfulSeek) {
+        _pendingSeeks++;
+      }
     } on PlatformException {
       if (mounted && seekRequest == request) setState(() => pendingSeek = null);
     }
@@ -1267,6 +1310,9 @@ class _PlayerState extends ConsumerState<PlayerPage>
   }
 
   Future<void> _save({bool forceSync = false}) async {
+    // 仅当前活跃播放器（或正在退出保存自身进度）可写进度，防止多播放器
+    // 共享全局事件流时旧实例串写其它作品的进度/观看状态。
+    if (!identical(_owner, this) && !exiting) return;
     if (ready && failure == null && (duration > 0 || position > 0)) {
       final finished = isPlaybackFinished(position, duration, ended);
       if (!widget.follow) {
@@ -1276,13 +1322,14 @@ class _PlayerState extends ConsumerState<PlayerPage>
             _lastRemoteSyncAt == null ||
             DateTime.now().difference(_lastRemoteSyncAt!) >=
                 const Duration(seconds: 15);
-        var deltaMs = 0;
+        final deltaMs = _watchClock.elapsedMilliseconds;
+        _watchClock.reset();
+        if (playing && !buffering && !seeking && !exiting && !ended) {
+          _watchClock.start();
+        }
+        final seeks = _pendingSeeks;
+        _pendingSeeks = 0;
         if (shouldSync) {
-          deltaMs = _watchClock.elapsedMilliseconds;
-          _watchClock.reset();
-          if (playing && !buffering && !seeking && !exiting && !ended) {
-            _watchClock.start();
-          }
           _lastRemoteSyncAt = DateTime.now();
         }
         await repo.savePosition(
@@ -1292,6 +1339,8 @@ class _PlayerState extends ConsumerState<PlayerPage>
           finished,
           syncRemote: shouldSync,
           deltaMs: deltaMs,
+          seeks: seeks,
+          ended: ended,
         );
       } else if (widget.assetId != null && finished) {
         await repo.setWatched(widget.assetId!, true, duration: duration);
@@ -1325,9 +1374,72 @@ class _PlayerState extends ConsumerState<PlayerPage>
   String get _subtitlePref =>
       'subtitle.${repo.api.server.display}.${widget.id}';
 
-  Future<List<SubtitleTrack>> _tracks() async {
-    final data = await repo.api.json('/api/assets/${widget.id}/subtitles');
-    return objects(data['subtitles']).map(SubtitleTrack.new).toList();
+  String _subtitleOffsetPref(String trackId) =>
+      'subtitle_offset.${repo.api.server.display}.${widget.id}.$trackId';
+
+  Future<int> _loadSavedSubtitleOffset(String trackId) async {
+    final raw = await repo.db.setting(_subtitleOffsetPref(trackId));
+    final parsed = int.tryParse(raw ?? '');
+    if (parsed == null) return 0;
+    return clampSubtitleOffsetMs(parsed);
+  }
+
+  Future<List<SubtitleTrack>> _tracks({bool allowFallback = false}) async {
+    List<SubtitleTrack> remote = const [];
+    try {
+      final data = await repo.api.json('/api/assets/${widget.id}/subtitles');
+      remote = objects(data['subtitles']).map(SubtitleTrack.new).toList();
+    } on PeachFailure {
+      if (!allowFallback) rethrow;
+    }
+    final cachedOnline = await repo.cachedOnlineSubtitles(widget.id);
+    if (cachedOnline.isEmpty) return remote;
+    final seen = {for (final t in remote) t.id};
+    return [
+      ...remote,
+      for (final track in cachedOnline)
+        if (seen.add(track.id)) track,
+    ];
+  }
+
+  Future<void> _applyLoadedSubtitle(
+    SubtitleTrack track,
+    String text,
+    int generation,
+  ) async {
+    final data = {'id': track.id, 'text': text, 'name': track.name};
+    final savedOffset = await _loadSavedSubtitleOffset(track.id);
+    if (!mounted || exiting || generation != subtitleGeneration) return;
+    final opEpoch = _subtitleOps.bumpEpoch();
+    await _subtitleOps.enqueue(() async {
+      if (!mounted ||
+          exiting ||
+          generation != subtitleGeneration ||
+          opEpoch != _subtitleOps.epoch) {
+        return;
+      }
+      final switchingTrack = selectedSubtitle != track.id;
+      final targetOffsetMs = switchingTrack ? savedOffset : subtitleOffsetMs;
+      final needsForceReload =
+          appliedSubtitleOffsets[track.id] != null &&
+          appliedSubtitleOffsets[track.id] != targetOffsetMs;
+      final payloadText = targetOffsetMs == 0
+          ? data['text']!
+          : shiftWebVtt(data['text']!, targetOffsetMs / 1000.0);
+      await _channel.invokeMethod<bool>('setSubtitle', {
+        'id': data['id']!,
+        'name': data['name']!,
+        'text': payloadText,
+        if (needsForceReload) 'forceReload': true,
+      });
+      appliedSubtitleOffsets[track.id] = targetOffsetMs;
+      if (!mounted || exiting || generation != subtitleGeneration) return;
+      setState(() {
+        selectedSubtitle = track.id;
+        if (switchingTrack) subtitleOffsetMs = targetOffsetMs;
+        loadedSubtitles[track.id] = data;
+      });
+    });
   }
 
   Future<void> _restoreSubtitle(int generation) async {
@@ -1382,6 +1494,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
       if (text == null) return;
       data = {'id': track.id, 'text': text, 'name': track.name};
     }
+    final savedOffset = await _loadSavedSubtitleOffset(track.id);
     if (!mounted || exiting || generation != subtitleGeneration) return;
     final opEpoch = _subtitleOps.bumpEpoch();
     await _subtitleOps.enqueue(() async {
@@ -1392,7 +1505,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
         return;
       }
       final switchingTrack = selectedSubtitle != track.id;
-      final targetOffsetMs = switchingTrack ? 0 : subtitleOffsetMs;
+      final targetOffsetMs = switchingTrack ? savedOffset : subtitleOffsetMs;
       final needsForceReload =
           appliedSubtitleOffsets[track.id] != null &&
           appliedSubtitleOffsets[track.id] != targetOffsetMs;
@@ -1409,7 +1522,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
       if (!mounted || exiting || generation != subtitleGeneration) return;
       setState(() {
         selectedSubtitle = track.id;
-        if (switchingTrack) subtitleOffsetMs = 0;
+        if (switchingTrack) subtitleOffsetMs = targetOffsetMs;
         loadedSubtitles[track.id] = data;
       });
     });
@@ -1450,7 +1563,18 @@ class _PlayerState extends ConsumerState<PlayerPage>
           'text': shifted,
           'forceReload': true,
         });
+        if (!mounted ||
+            exiting ||
+            selectedSubtitle != id ||
+            epoch != _subtitleOps.epoch) {
+          return;
+        }
         appliedSubtitleOffsets[id] = targetOffsetMs;
+        unawaited(
+          repo.db
+              .setSetting(_subtitleOffsetPref(id), '$targetOffsetMs')
+              .catchError((Object _) {}),
+        );
       } on PlatformException {
         if (!mounted ||
             exiting ||
@@ -1486,7 +1610,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
     subtitleMenuOpen = true;
     hideControls?.cancel();
     try {
-      final tracks = await _tracks();
+      final tracks = await _tracks(allowFallback: true);
       if (!mounted || exiting) return;
       final choice = await showModalBottomSheet<Object>(
         context: context,
@@ -1519,6 +1643,14 @@ class _PlayerState extends ConsumerState<PlayerPage>
                     ),
                   ),
                   ListTile(
+                    leading: const Icon(Icons.travel_explore_rounded),
+                    title: const Text('在线搜索字幕'),
+                    subtitle: const Text('通过 Peach 搜索在线中文 / 英文字幕'),
+                    trailing: const Icon(Icons.chevron_right_rounded),
+                    onTap: () => Navigator.pop(sheetContext, 'search_online'),
+                  ),
+                  const Divider(height: 8),
+                  ListTile(
                     title: const Text('关闭字幕'),
                     selected: selectedSubtitle == 'off',
                     trailing: selectedSubtitle == 'off'
@@ -1526,7 +1658,8 @@ class _PlayerState extends ConsumerState<PlayerPage>
                         : null,
                     onTap: () => Navigator.pop(sheetContext, 'off'),
                   ),
-                  if (tracks.isEmpty) const ListTile(title: Text('没有可用的外挂字幕')),
+                  if (tracks.isEmpty)
+                    const ListTile(title: Text('没有可用的本地或缓存字幕')),
                   for (final track in tracks)
                     Builder(
                       builder: (context) {
@@ -1701,7 +1834,30 @@ class _PlayerState extends ConsumerState<PlayerPage>
       subtitleOffsetTimer?.cancel();
       subtitleOffsetTimer = null;
       final generation = ++subtitleGeneration;
-      if (choice == 'off') {
+      if (choice == 'search_online') {
+        final initialQuery = (_assetCode?.trim().isNotEmpty == true)
+            ? _assetCode!.trim()
+            : widget.title.trim();
+        final picked =
+            await showModalBottomSheet<({SubtitleTrack track, String text})>(
+              context: context,
+              isScrollControlled: true,
+              builder: (_) => _OnlineSubtitleSearchSheet(
+                repo: repo,
+                assetId: widget.id,
+                initialQuery: initialQuery,
+              ),
+            );
+        if (picked == null || !mounted || exiting) return;
+        final onlineGen = ++subtitleGeneration;
+        await _applyLoadedSubtitle(picked.track, picked.text, onlineGen);
+        if (mounted && selectedSubtitle == picked.track.id) {
+          await repo.db.setSetting(_subtitlePref, picked.track.id);
+          _flashAction(Icons.subtitles_rounded, '已加载在线字幕');
+        } else {
+          _restoreDisplayedSubtitleOffset();
+        }
+      } else if (choice == 'off') {
         final clearEpoch = _subtitleOps.bumpEpoch();
         await _subtitleOps.enqueue(() async {
           if (!mounted || exiting || clearEpoch != _subtitleOps.epoch) return;
@@ -1756,8 +1912,20 @@ class _PlayerState extends ConsumerState<PlayerPage>
     hideControls?.cancel();
     hideLockButton?.cancel();
     actionFeedbackTimer?.cancel();
-    subtitleOffsetTimer?.cancel();
-    subtitleOffsetTimer = null;
+    if (subtitleOffsetTimer != null) {
+      subtitleOffsetTimer?.cancel();
+      subtitleOffsetTimer = null;
+      final subId = selectedSubtitle;
+      if (subId != null &&
+          subId != 'off' &&
+          loadedSubtitles.containsKey(subId)) {
+        unawaited(
+          repo.db
+              .setSetting(_subtitleOffsetPref(subId), '$subtitleOffsetMs')
+              .catchError((Object _) {}),
+        );
+      }
+    }
     upNextTimer?.cancel();
     upNextTimer = null;
     upNextSibling = null;
@@ -2790,6 +2958,7 @@ bool isSubtitleTrackSelected(SubtitleTrack track, String? selectedSubtitle) =>
     track.playable && selectedSubtitle != null && selectedSubtitle == track.id;
 
 String subtitleTrackDetails(SubtitleTrack track, List<SubtitleTrack> all) => [
+  if (track.isCachedOnline) '在线缓存',
   if (track.format.isNotEmpty) track.format.toUpperCase(),
   if (!track.playable) track.note.isEmpty ? '暂不支持此字幕文件' : track.note,
   if (track.fileName.isNotEmpty &&
@@ -3447,6 +3616,542 @@ class PlayerControlBar extends StatelessWidget {
           ),
         ),
       ],
+    );
+  }
+}
+
+class _OnlineSubtitleSearchSheet extends StatefulWidget {
+  const _OnlineSubtitleSearchSheet({
+    required this.repo,
+    required this.assetId,
+    required this.initialQuery,
+  });
+
+  final Repository repo;
+  final int assetId;
+  final String initialQuery;
+
+  @override
+  State<_OnlineSubtitleSearchSheet> createState() =>
+      _OnlineSubtitleSearchSheetState();
+}
+
+class _OnlineSubtitleSearchSheetState
+    extends State<_OnlineSubtitleSearchSheet> {
+  late final TextEditingController _controller = TextEditingController(
+    text: widget.initialQuery,
+  );
+  String _language = 'zh';
+  String _activeQuery = '';
+  String _activeLanguage = 'zh';
+  bool _searching = false;
+  bool _loadingMore = false;
+  bool _hasSearched = false;
+  bool _hasMore = false;
+  int _offset = 0;
+  int _searchGen = 0;
+  int _pageGen = 0;
+  int _pickGen = 0;
+  String _source = 'SubtitleCat';
+  String? _error;
+  List<OnlineSubtitleHit> _results = const [];
+  String? _busyHitId;
+  final Map<String, List<OnlineSubtitleFile>> _expandedFiles = {};
+
+  @override
+  void initState() {
+    super.initState();
+    if (_controller.text.trim().length >= 3) {
+      unawaited(_runSearch(reset: true));
+    }
+  }
+
+  @override
+  void dispose() {
+    _searchGen++;
+    _pageGen++;
+    _pickGen++;
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _runSearch({required bool reset}) async {
+    if (!reset) {
+      if (_searching || _loadingMore || !_hasMore || _activeQuery.isEmpty) {
+        return;
+      }
+      final searchGen = _searchGen;
+      final pageGen = ++_pageGen;
+      final nextOffset = _offset + 6;
+      setState(() {
+        _error = null;
+        _loadingMore = true;
+      });
+      try {
+        final res = await widget.repo.searchOnlineSubtitles(
+          _activeQuery,
+          offset: nextOffset,
+          language: _activeLanguage,
+        );
+        if (!mounted || searchGen != _searchGen || pageGen != _pageGen) return;
+        setState(() {
+          _loadingMore = false;
+          _source = res.source;
+          _offset = nextOffset;
+          _hasMore = res.more;
+          final seen = {for (final item in _results) item.id};
+          _results = [
+            ..._results,
+            for (final item in res.results)
+              if (seen.add(item.id)) item,
+          ];
+        });
+      } catch (error) {
+        if (!mounted || searchGen != _searchGen || pageGen != _pageGen) return;
+        setState(() {
+          _loadingMore = false;
+          _error = errorText(error);
+        });
+      }
+      return;
+    }
+
+    final query = _controller.text.trim();
+    if (query.length < 3 || query.length > 200) {
+      _searchGen++;
+      _pageGen++;
+      _pickGen++;
+      setState(() {
+        _error = '请输入 3～200 个字符的关键词（如番号或片名）';
+        _hasSearched = true;
+        _searching = false;
+        _loadingMore = false;
+        _activeQuery = '';
+        _results = const [];
+        _hasMore = false;
+        _offset = 0;
+        _expandedFiles.clear();
+        _busyHitId = null;
+      });
+      return;
+    }
+    final searchGen = ++_searchGen;
+    final pageGen = ++_pageGen;
+    _pickGen++;
+    _activeQuery = query;
+    _activeLanguage = _language;
+    setState(() {
+      _error = null;
+      _hasSearched = true;
+      _searching = true;
+      _loadingMore = false;
+      _results = const [];
+      _hasMore = false;
+      _offset = 0;
+      _expandedFiles.clear();
+      _busyHitId = null;
+    });
+    try {
+      final res = await widget.repo.searchOnlineSubtitles(
+        _activeQuery,
+        offset: 0,
+        language: _activeLanguage,
+      );
+      if (!mounted || searchGen != _searchGen || pageGen != _pageGen) return;
+      setState(() {
+        _searching = false;
+        _source = res.source;
+        _offset = 0;
+        _hasMore = res.more;
+        _results = res.results;
+      });
+    } catch (error) {
+      if (!mounted || searchGen != _searchGen || pageGen != _pageGen) return;
+      setState(() {
+        _searching = false;
+        _error = errorText(error);
+      });
+    }
+  }
+
+  Future<void> _selectHit(OnlineSubtitleHit hit) async {
+    if (_busyHitId != null) return;
+    final cached = _expandedFiles[hit.id];
+    if (cached != null) {
+      if (cached.length == 1) {
+        await _downloadFile(hit, cached.first);
+      } else {
+        setState(() => _expandedFiles.remove(hit.id));
+      }
+      return;
+    }
+    final searchGen = _searchGen;
+    final pickGen = _pickGen;
+    final requestLang = _activeLanguage;
+    setState(() {
+      _busyHitId = hit.id;
+      _error = null;
+    });
+    try {
+      final files = await widget.repo.onlineSubtitleFiles(
+        hit.id,
+        language: requestLang,
+      );
+      if (!mounted || searchGen != _searchGen || pickGen != _pickGen) return;
+      if (files.isEmpty) {
+        setState(() {
+          _busyHitId = null;
+          _error = '该条目暂无可用字幕文件，请尝试其他结果';
+        });
+        return;
+      }
+      if (files.length == 1) {
+        await _downloadFile(
+          hit,
+          files.first,
+          keepBusy: true,
+          requestLanguage: requestLang,
+          expectedSearchGen: searchGen,
+          expectedPickGen: pickGen,
+        );
+        return;
+      }
+      setState(() {
+        _busyHitId = null;
+        _expandedFiles[hit.id] = files;
+      });
+    } catch (error) {
+      if (!mounted || searchGen != _searchGen || pickGen != _pickGen) return;
+      setState(() {
+        _busyHitId = null;
+        _error = errorText(error);
+      });
+    }
+  }
+
+  Future<void> _downloadFile(
+    OnlineSubtitleHit hit,
+    OnlineSubtitleFile file, {
+    bool keepBusy = false,
+    String? requestLanguage,
+    int? expectedSearchGen,
+    int? expectedPickGen,
+  }) async {
+    if (!keepBusy && _busyHitId != null) return;
+    final searchGen = expectedSearchGen ?? _searchGen;
+    final pickGen = expectedPickGen ?? _pickGen;
+    final lang = requestLanguage ?? _activeLanguage;
+    if (!keepBusy) {
+      setState(() {
+        _busyHitId = hit.id;
+        _error = null;
+      });
+    }
+    try {
+      final downloaded = await widget.repo.downloadOnlineSubtitle(
+        widget.assetId,
+        hit.id,
+        file,
+        language: lang,
+        displayName: hit.title,
+      );
+      if (!mounted || searchGen != _searchGen || pickGen != _pickGen) return;
+      final route = ModalRoute.of(context);
+      if (route == null || !route.isCurrent) {
+        setState(() => _busyHitId = null);
+        return;
+      }
+      Navigator.of(context).pop(downloaded);
+    } catch (error) {
+      if (!mounted || searchGen != _searchGen || pickGen != _pickGen) return;
+      setState(() {
+        _busyHitId = null;
+        _error = errorText(error);
+      });
+    }
+  }
+
+  void _closeSheet() {
+    _pickGen++;
+    final route = ModalRoute.of(context);
+    if (route != null && route.isCurrent) {
+      Navigator.of(context).pop();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = context.peach;
+    final insetsBottom = MediaQuery.viewInsetsOf(context).bottom;
+    return SafeArea(
+      child: Padding(
+        padding: EdgeInsets.only(bottom: insetsBottom),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final maxH = constraints.hasBoundedHeight
+                ? (insetsBottom > 0
+                      ? constraints.maxHeight
+                      : constraints.maxHeight * 0.85)
+                : 520.0;
+            final titleRow = Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 8, 4),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '在线搜索字幕',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: '关闭',
+                    onPressed: _closeSheet,
+                    icon: const Icon(Icons.close_rounded),
+                  ),
+                ],
+              ),
+            );
+            final pinTitle = maxH >= 160;
+            final header = Padding(
+              padding: EdgeInsets.fromLTRB(16, pinTitle ? 4 : 12, 12, 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (!pinTitle) ...[titleRow, const SizedBox(height: 2)],
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _controller,
+                          textInputAction: TextInputAction.search,
+                          onSubmitted: (_) => _runSearch(reset: true),
+                          decoration: InputDecoration(
+                            hintText: '输入番号或关键词（至少 3 个字符）',
+                            isDense: true,
+                            prefixIcon: const Icon(Icons.search_rounded),
+                            suffixIcon:
+                                ValueListenableBuilder<TextEditingValue>(
+                                  valueListenable: _controller,
+                                  builder: (_, value, _) => value.text.isEmpty
+                                      ? const SizedBox.shrink()
+                                      : IconButton(
+                                          tooltip: '清除',
+                                          onPressed: () {
+                                            _controller.clear();
+                                            setState(() => _error = null);
+                                          },
+                                          icon: const Icon(Icons.clear_rounded),
+                                        ),
+                                ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton(
+                        onPressed: _searching
+                            ? null
+                            : () => _runSearch(reset: true),
+                        child: const Text('搜索'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      for (final (code, label) in const [
+                        ('zh', '中文（简/繁）'),
+                        ('en', 'English'),
+                      ])
+                        ChoiceChip(
+                          label: Text(label),
+                          selected: _language == code,
+                          onSelected: _searching
+                              ? null
+                              : (selected) {
+                                  if (!selected || _language == code) return;
+                                  setState(() => _language = code);
+                                  if (_controller.text.trim().length >= 3) {
+                                    unawaited(_runSearch(reset: true));
+                                  }
+                                },
+                        ),
+                      Text(
+                        '来源：$_source',
+                        style: Theme.of(
+                          context,
+                        ).textTheme.bodySmall?.copyWith(color: t.inkTertiary),
+                      ),
+                    ],
+                  ),
+                  if (_error != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      _error!,
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: Theme.of(context).colorScheme.error,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            );
+            final scrollView = CustomScrollView(
+              slivers: [
+                SliverToBoxAdapter(child: header),
+                const SliverToBoxAdapter(child: Divider(height: 1)),
+                if (_searching)
+                  const SliverToBoxAdapter(
+                    child: Center(
+                      child: Padding(
+                        padding: EdgeInsets.all(24),
+                        child: CircularProgressIndicator(),
+                      ),
+                    ),
+                  )
+                else if (_results.isEmpty)
+                  SliverToBoxAdapter(
+                    child: Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Text(
+                          _hasSearched
+                              ? '未找到匹配字幕，可尝试修改番号或切换语言'
+                              : '输入番号或关键词后点击「搜索」',
+                          textAlign: TextAlign.center,
+                          style: Theme.of(context).textTheme.bodyMedium
+                              ?.copyWith(color: t.inkSecondary),
+                        ),
+                      ),
+                    ),
+                  )
+                else
+                  SliverPadding(
+                    padding: const EdgeInsets.fromLTRB(12, 4, 12, 16),
+                    sliver: SliverList.separated(
+                      itemCount: _results.length + (_hasMore ? 1 : 0),
+                      separatorBuilder: (_, _) =>
+                          Divider(height: 1, color: t.border),
+                      itemBuilder: (context, index) {
+                        if (index >= _results.length) {
+                          return Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 10),
+                            child: Center(
+                              child: OutlinedButton(
+                                onPressed: _loadingMore
+                                    ? null
+                                    : () => _runSearch(reset: false),
+                                child: _loadingMore
+                                    ? const SizedBox(
+                                        width: 16,
+                                        height: 16,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                        ),
+                                      )
+                                    : const Text('加载更多'),
+                              ),
+                            ),
+                          );
+                        }
+                        final hit = _results[index];
+                        final isBusy = _busyHitId == hit.id;
+                        final files = _expandedFiles[hit.id];
+                        final langs = hit.languages
+                            .map(subtitleLanguageLabel)
+                            .join(' · ');
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            ListTile(
+                              contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 2,
+                              ),
+                              title: Text(
+                                hit.title.isEmpty ? '未命名字幕' : hit.title,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              subtitle: Text(
+                                [
+                                  if (langs.isNotEmpty) langs,
+                                  hit.format.toUpperCase(),
+                                ].join(' · '),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              trailing: isBusy
+                                  ? const SizedBox(
+                                      width: 20,
+                                      height: 20,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                      ),
+                                    )
+                                  : Icon(
+                                      files != null
+                                          ? Icons.expand_less_rounded
+                                          : Icons.download_rounded,
+                                    ),
+                              onTap: _busyHitId != null
+                                  ? null
+                                  : () => _selectHit(hit),
+                            ),
+                            if (files != null && files.isNotEmpty)
+                              Padding(
+                                padding: const EdgeInsets.fromLTRB(
+                                  12,
+                                  0,
+                                  12,
+                                  10,
+                                ),
+                                child: Wrap(
+                                  spacing: 8,
+                                  runSpacing: 6,
+                                  children: [
+                                    for (final file in files)
+                                      ActionChip(
+                                        avatar: const Icon(
+                                          Icons.subtitles_outlined,
+                                          size: 16,
+                                        ),
+                                        label: Text(
+                                          subtitleLanguageLabel(file.language),
+                                        ),
+                                        onPressed: _busyHitId != null
+                                            ? null
+                                            : () => _downloadFile(hit, file),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                          ],
+                        );
+                      },
+                    ),
+                  ),
+              ],
+            );
+            return SizedBox(
+              height: maxH,
+              child: pinTitle
+                  ? Column(
+                      children: [
+                        titleRow,
+                        Expanded(child: scrollView),
+                      ],
+                    )
+                  : scrollView,
+            );
+          },
+        ),
+      ),
     );
   }
 }

@@ -23,6 +23,111 @@ int remotePositionMs(Object? value) {
 int remotePositionUpdatedAt(Object? value) =>
     value is Map ? (integer(value['updated_at']) ?? 0) : 0;
 
+const double _maxUnixSeconds = 4102444800.0; // 2100-01-01T00:00:00Z
+
+int? safeUnixSecondsToMs(Object? value) {
+  if (value is! num || !value.isFinite) return null;
+  final seconds = value.toDouble();
+  if (seconds <= 0 || seconds >= _maxUnixSeconds) return null;
+  return (seconds * 1000).round();
+}
+
+final _validVttCuePattern = RegExp(
+  r'^\s*((?:\d{2,}:)?\d{2}:\d{2}\.\d{3})\s*-->\s*((?:\d{2,}:)?\d{2}:\d{2}\.\d{3})(?:[ \t].*)?$',
+);
+
+int? _vttTimeToMs(String value) {
+  final dot = value.lastIndexOf('.');
+  if (dot < 0) return null;
+  final ms = int.tryParse(value.substring(dot + 1));
+  if (ms == null || ms < 0 || ms > 999) return null;
+  final parts = value.substring(0, dot).split(':');
+  if (parts.length == 2) {
+    final m = int.tryParse(parts[0]);
+    final s = int.tryParse(parts[1]);
+    if (m == null || s == null || m < 0 || s < 0 || s >= 60) return null;
+    return (m * 60 + s) * 1000 + ms;
+  }
+  if (parts.length == 3) {
+    final h = int.tryParse(parts[0]);
+    final m = int.tryParse(parts[1]);
+    final s = int.tryParse(parts[2]);
+    if (h == null ||
+        m == null ||
+        s == null ||
+        h < 0 ||
+        m < 0 ||
+        m >= 60 ||
+        s < 0 ||
+        s >= 60) {
+      return null;
+    }
+    return ((h * 60 + m) * 60 + s) * 1000 + ms;
+  }
+  return null;
+}
+
+bool _isVttNonCueHeader(String line) {
+  final trimmed = line.trim();
+  bool match(String keyword) =>
+      trimmed == keyword ||
+      trimmed.startsWith('$keyword ') ||
+      trimmed.startsWith('$keyword\t');
+  return match('NOTE') || match('STYLE') || match('REGION');
+}
+
+bool isValidWebVtt(String? raw) {
+  if (raw == null || raw.isEmpty) return false;
+  final normalized = raw.startsWith('\uFEFF') ? raw.substring(1) : raw;
+  final lines = normalized
+      .replaceAll('\r\n', '\n')
+      .replaceAll('\r', '\n')
+      .split('\n');
+  if (lines.isEmpty) return false;
+  final first = lines.first;
+  if (first != 'WEBVTT' &&
+      !first.startsWith('WEBVTT ') &&
+      !first.startsWith('WEBVTT\t')) {
+    return false;
+  }
+  // WebVTT requires a blank line separating the header from cue blocks.
+  var index = 1;
+  while (index < lines.length && lines[index].trim().isNotEmpty) {
+    index++;
+  }
+  if (index >= lines.length) return false;
+
+  final blocks = <List<String>>[];
+  var current = <String>[];
+  for (var i = index + 1; i < lines.length; i++) {
+    final line = lines[i];
+    if (line.trim().isEmpty) {
+      if (current.isNotEmpty) {
+        blocks.add(current);
+        current = <String>[];
+      }
+    } else {
+      current.add(line);
+    }
+  }
+  if (current.isNotEmpty) blocks.add(current);
+
+  for (final block in blocks) {
+    if (block.isEmpty || _isVttNonCueHeader(block.first)) continue;
+    RegExpMatch? match = _validVttCuePattern.firstMatch(block[0]);
+    if (match == null && block.length >= 2 && !block[0].contains('-->')) {
+      match = _validVttCuePattern.firstMatch(block[1]);
+    }
+    if (match == null) continue;
+    final start = _vttTimeToMs(match.group(1)!);
+    final end = _vttTimeToMs(match.group(2)!);
+    if (start != null && end != null && end > start) {
+      return true;
+    }
+  }
+  return false;
+}
+
 @freezed
 abstract class Asset with _$Asset {
   // Freezed copies this annotation onto its generated class.
@@ -86,12 +191,25 @@ class AssetDetail {
       samples = objects(
         json['sample_images'],
       ).map((row) => integer(row['n'])).whereType<int>().toList(),
-      oCount = (integer(json['o_count']) ?? 0).clamp(0, 1 << 30);
+      oCount = (integer(json['o_count']) ?? 0).clamp(0, 1 << 30),
+      playCount = integer(json['play_count']),
+      playSeconds = json['play_seconds'] is num
+          ? (json['play_seconds'] as num).toDouble()
+          : null,
+      seekCount = integer(json['seek_count']),
+      maxReached = json['max_reached'] is num
+          ? (json['max_reached'] as num).toDouble()
+          : null,
+      leaveRatio = json['leave_ratio'] is num
+          ? (json['leave_ratio'] as num).toDouble()
+          : null;
   final Asset asset;
   final List<Person> performers;
   final List<String> performerNames, series, tags;
   final List<int> samples;
   final int oCount;
+  final int? playCount, seekCount;
+  final double? playSeconds, maxReached, leaveRatio;
 }
 
 class Person {
@@ -216,8 +334,188 @@ class SubtitleTrack {
       format = string(row['format']),
       note = string(row['note']),
       playable = flag(row['playable']);
+  const SubtitleTrack.cached({
+    required this.id,
+    required this.name,
+    this.format = 'VTT',
+    this.note = '在线缓存',
+  }) : path = '',
+       fileName = '',
+       playable = true;
   final String id, name, path, fileName, format, note;
   final bool playable;
+  bool get isCachedOnline => id.startsWith('online:');
+}
+
+class OnlineSubtitleHit {
+  const OnlineSubtitleHit({
+    required this.id,
+    required this.title,
+    required this.languages,
+    required this.format,
+    required this.source,
+  });
+
+  factory OnlineSubtitleHit.fromJson(
+    Json row, {
+    String source = 'SubtitleCat',
+  }) {
+    return OnlineSubtitleHit(
+      id: string(row['id']).trim(),
+      title: string(row['title']).trim(),
+      languages: (row['languages'] as List? ?? const [])
+          .whereType<String>()
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toList(),
+      format: string(row['format']).trim().isEmpty
+          ? 'SRT'
+          : string(row['format']).trim(),
+      source: source,
+    );
+  }
+
+  final String id, title, format, source;
+  final List<String> languages;
+}
+
+class OnlineSubtitleFile {
+  const OnlineSubtitleFile({
+    required this.index,
+    required this.name,
+    required this.language,
+    required this.playable,
+  });
+
+  factory OnlineSubtitleFile.fromJson(Json row) => OnlineSubtitleFile(
+    index: integer(row['index']) ?? 0,
+    name: string(row['name']).trim(),
+    language: string(row['language']).trim(),
+    playable: row.containsKey('playable') ? flag(row['playable']) : true,
+  );
+
+  final int index;
+  final String name, language;
+  final bool playable;
+}
+
+String subtitleLanguageLabel(String bcp47) => switch (bcp47.trim()) {
+  'zh-Hans' || 'zh-CN' || 'zh' => '简体中文',
+  'zh-Hant' || 'zh-TW' => '繁体中文',
+  'en' || 'en-US' || 'en-GB' => '英文',
+  final other => other.isEmpty ? '未知语言' : other,
+};
+
+class AssetWatchStats {
+  const AssetWatchStats({
+    required this.assetId,
+    this.playCount = 0,
+    this.playSeconds = 0,
+    this.seekCount = 0,
+    this.maxReached = 0,
+    this.leaveRatio,
+    this.durationSeconds = 0,
+    this.lastPlayedAt = 0,
+    this.updatedAt = 0,
+  });
+
+  final int assetId;
+  final int playCount;
+  final double playSeconds;
+  final int seekCount;
+  final double maxReached;
+  final double? leaveRatio;
+  final double durationSeconds;
+  final int lastPlayedAt;
+  final int updatedAt;
+
+  double? get realRatio => durationSeconds > 0
+      ? (playSeconds / durationSeconds).clamp(0.0, 99.0)
+      : null;
+
+  bool get isSkimmed =>
+      durationSeconds > 0 &&
+      playSeconds > 0 &&
+      maxReached > 0.6 &&
+      (playSeconds / durationSeconds) < (maxReached - 0.25);
+
+  bool get hasData =>
+      playCount > 0 || playSeconds > 0 || seekCount > 0 || maxReached > 0;
+}
+
+class LocalRecentWatchItem {
+  const LocalRecentWatchItem({
+    required this.assetId,
+    required this.title,
+    required this.code,
+    required this.coverPath,
+    required this.playCount,
+    required this.playSeconds,
+    this.remotePlaySeconds = 0.0,
+    this.localOnlyPlaySeconds = 0.0,
+    this.unsentPlaySeconds = 0.0,
+    required this.durationSeconds,
+    required this.maxReached,
+    required this.seekCount,
+    required this.oCount,
+    required this.lastPlayedAt,
+  });
+
+  final int assetId;
+  final String title;
+  final String? code;
+  final String? coverPath;
+  final int playCount;
+  final double playSeconds;
+  final double remotePlaySeconds;
+  final double localOnlyPlaySeconds;
+  final double unsentPlaySeconds;
+  final double durationSeconds;
+  final double maxReached;
+  final int seekCount;
+  final int oCount;
+  final int lastPlayedAt;
+
+  double get confirmedPlaySeconds =>
+      remotePlaySeconds + localOnlyPlaySeconds + unsentPlaySeconds;
+
+  double? get realRatio => durationSeconds > 0
+      ? (playSeconds / durationSeconds).clamp(0.0, 99.0)
+      : null;
+
+  bool get isSkimmed =>
+      durationSeconds > 0 &&
+      playSeconds > 0 &&
+      maxReached > 0.6 &&
+      (playSeconds / durationSeconds) < (maxReached - 0.25);
+}
+
+class LocalWatchSummary {
+  const LocalWatchSummary({
+    required this.playedCount,
+    required this.watchedCount,
+    required this.totalPlaySeconds,
+    required this.confirmedTotalPlaySeconds,
+    required this.localOnlyPlaySeconds,
+    required this.unsentPlaySeconds,
+    required this.totalSeekCount,
+    required this.totalClimaxCount,
+    required this.skimmedCount,
+    required this.recent,
+    required this.replays,
+  });
+
+  final int playedCount;
+  final int watchedCount;
+  final double totalPlaySeconds;
+  final double confirmedTotalPlaySeconds;
+  final double localOnlyPlaySeconds;
+  final double unsentPlaySeconds;
+  final int totalSeekCount;
+  final int totalClimaxCount;
+  final int skimmedCount;
+  final List<LocalRecentWatchItem> recent;
+  final List<({int plays, int count})> replays;
 }
 
 class ServerVersionInfo {

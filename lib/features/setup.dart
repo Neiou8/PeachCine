@@ -236,8 +236,8 @@ class SettingsPage extends ConsumerStatefulWidget {
 }
 
 class _SettingsPageState extends ConsumerState<SettingsPage> {
-  static const _appVersion = '0.7.0';
-  static const _buildNumber = '10';
+  static const _appVersion = '0.8.0';
+  static const _buildNumber = '11';
   static const _repoUrl = 'https://github.com/Neiou8/PeachCine';
   static const _issuesUrl = 'https://github.com/Neiou8/PeachCine/issues';
   static const _settingKeys = [
@@ -719,17 +719,21 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                       final savedVersion = ref.read(
                         savedVersionProvider.notifier,
                       );
+                      final watchStatsVersion = ref.read(
+                        watchStatsVersionProvider.notifier,
+                      );
                       setState(() => syncing = true);
                       try {
                         final report = await repo.syncWithPeach();
                         watchedVersion.state++;
                         savedVersion.state++;
+                        watchStatsVersion.state++;
                         if (mounted) await _reload();
                         if (context.mounted) {
                           final message = report.readOnly
                               ? 'Peach 当前为只读模式：已拉取 ${report.pulledTotal} 项，本机修改保留在本机'
                               : report.failedWrites > 0
-                              ? '同步部分完成：拉取 ${report.pulledTotal} 项，上传 ${report.pushedTotal} 项，${report.failedWrites} 项待重试'
+                              ? '同步部分完成：拉取 ${report.pulledTotal} 项，上传 ${report.pushedTotal} 项，${report.failedWrites} 项待确认或重试'
                               : (report.pulledTotal == 0 &&
                                     report.pushedTotal == 0)
                               ? '已与 Peach 同步，暂无新变更'

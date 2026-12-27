@@ -2303,11 +2303,27 @@ class _ItemPageState extends ConsumerState<ItemPage> {
           await repo.detail(id),
           await repo.position(id),
           await repo.isWatched(id),
+          await repo.assetWatchStats(id),
         ),
         builder: (result, refresh) {
-          final (data, position, watched) = result;
+          final (data, position, watched, localWatch) = result;
           final detail = data.detail;
           final item = detail.asset;
+          final effectiveWatch =
+              localWatch ??
+              ((detail.playCount ?? 0) > 0 ||
+                      (detail.playSeconds ?? 0) > 0 ||
+                      (detail.maxReached ?? 0) > 0
+                  ? AssetWatchStats(
+                      assetId: id,
+                      playCount: detail.playCount ?? 0,
+                      playSeconds: detail.playSeconds ?? 0,
+                      seekCount: detail.seekCount ?? 0,
+                      maxReached: detail.maxReached ?? 0,
+                      leaveRatio: detail.leaveRatio,
+                      durationSeconds: (item.duration ?? 0).toDouble(),
+                    )
+                  : null);
           final samplePaths = item.code?.isNotEmpty != true
               ? const <String>[]
               : [
@@ -2471,6 +2487,10 @@ class _ItemPageState extends ConsumerState<ItemPage> {
                       ),
                   ],
                 ),
+                if (effectiveWatch != null && effectiveWatch.hasData) ...[
+                  const SizedBox(height: 16),
+                  _ItemWatchStatsCard(stats: effectiveWatch),
+                ],
                 _ItemSiblingsSection(id: id, revision: _siblingsRevision),
                 if (detail.performers.isNotEmpty ||
                     detail.performerNames.isNotEmpty) ...[
@@ -2814,6 +2834,93 @@ class _ItemRelatedSectionState extends ConsumerState<_ItemRelatedSection> {
           ],
         );
       },
+    );
+  }
+}
+
+class _ItemWatchStatsCard extends StatelessWidget {
+  const _ItemWatchStatsCard({required this.stats});
+
+  final AssetWatchStats stats;
+
+  String _formatDuration(double seconds) {
+    if (seconds <= 0) return '0 分钟';
+    if (seconds < 60) return '< 1 分钟';
+    if (seconds < 3600) return '${(seconds / 60).round()} 分钟';
+    return '${(seconds / 3600).toStringAsFixed(1)} 小时';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = context.peach;
+    final realRatio = stats.realRatio;
+    final realPct = realRatio != null
+        ? (realRatio.clamp(0.0, 9.99) * 100).round()
+        : null;
+    final maxPct = (stats.maxReached.clamp(0.0, 1.0) * 100).round();
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: t.surfaceElevated,
+        borderRadius: BorderRadius.circular(PeachTheme.radiusLg),
+        border: Border.all(color: t.border),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.insights_rounded, size: 17, color: t.accentText),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '真实观看数据',
+                    style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                      color: t.inkPrimary,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                if (stats.isSkimmed)
+                  const PeachMetaChip('快进略看', icon: Icons.fast_forward_rounded),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                if (stats.playCount > 0)
+                  PeachMetaChip(
+                    '播放 ${stats.playCount} 次',
+                    icon: Icons.play_arrow_rounded,
+                  ),
+                if (stats.playSeconds > 0)
+                  PeachMetaChip(
+                    '真实观看 ${_formatDuration(stats.playSeconds)}',
+                    highlighted: true,
+                    icon: Icons.timer_outlined,
+                  ),
+                if (realPct != null && stats.playSeconds > 0)
+                  PeachMetaChip(
+                    '实看 $realPct%',
+                    positive: realPct >= 80,
+                    icon: Icons.donut_large_rounded,
+                  ),
+                if (maxPct > 0 &&
+                    (realPct == null || (maxPct - realPct).abs() >= 10))
+                  PeachMetaChip('最远进度 $maxPct%', icon: Icons.flag_outlined),
+                if (stats.seekCount > 0)
+                  PeachMetaChip(
+                    '跳转 ${stats.seekCount} 次',
+                    icon: Icons.fast_forward_outlined,
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
