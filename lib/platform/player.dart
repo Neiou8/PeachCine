@@ -2375,10 +2375,12 @@ class _PlayerState extends ConsumerState<PlayerPage>
             _time(displayedPosition),
             Expanded(
               child: Slider(
-                value: displayedPosition.toDouble().clamp(
-                  0.0,
-                  max(1, duration).toDouble(),
-                ),
+                value: duration > 0
+                    ? displayedPosition.toDouble().clamp(
+                        0.0,
+                        duration.toDouble(),
+                      )
+                    : 0.0,
                 max: max(1, duration).toDouble(),
                 semanticFormatterCallback: (value) =>
                     spokenPlaybackTime(value.round()),

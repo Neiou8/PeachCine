@@ -2882,8 +2882,6 @@ class _ItemWatchStatsCard extends StatelessWidget {
                     ),
                   ),
                 ),
-                if (stats.isSkimmed)
-                  const PeachMetaChip('快进略看', icon: Icons.fast_forward_rounded),
               ],
             ),
             const SizedBox(height: 10),
@@ -2916,6 +2914,8 @@ class _ItemWatchStatsCard extends StatelessWidget {
                     '跳转 ${stats.seekCount} 次',
                     icon: Icons.fast_forward_outlined,
                   ),
+                if (stats.isSkimmed)
+                  const PeachMetaChip('快进略看', icon: Icons.fast_forward_rounded),
               ],
             ),
           ],

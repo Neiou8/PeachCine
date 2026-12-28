@@ -2469,6 +2469,7 @@ class _RealWatchStatsCard extends StatelessWidget {
                           '最远 ${_formatPercent(item.maxReached)}',
                         if (item.seekCount > 0) '跳转 ${item.seekCount} 次',
                         if (item.oCount > 0) '高潮 ×${item.oCount}',
+                        if (item.isSkimmed) '快进略看',
                       ];
                       return Material(
                         color: Colors.transparent,
@@ -2525,13 +2526,6 @@ class _RealWatchStatsCard extends StatelessWidget {
                                               ],
                                             ),
                                       ),
-                                      if (item.isSkimmed) ...[
-                                        const SizedBox(height: 4),
-                                        const PeachMetaChip(
-                                          '快进略看',
-                                          icon: Icons.fast_forward_rounded,
-                                        ),
-                                      ],
                                     ],
                                   ),
                                 ),
