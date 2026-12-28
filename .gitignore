@@ -1,3 +1,20 @@
+# Publish Android build inputs, signing helper, and required release documents.
+/*
+!/.gitignore
+!/.metadata
+!/LICENSE
+!/README.md
+!/pubspec.yaml
+!/pubspec.lock
+!/android/
+!/lib/
+!/icon/
+/icon/*
+!/icon/peachcine_icon.png
+!/tool/
+/tool/*
+!/tool/sign-release.ps1
+
 # Miscellaneous
 *.class
 *.log
@@ -64,7 +81,10 @@ app.*.map.json
 *.jks
 *.keystore
 *.p12
+*.pfx
 *.dpapi
+*.pem
+*.key
 key.properties
 *-signing.properties
 local.properties
@@ -72,8 +92,20 @@ local.properties
 .env.*
 
 # Temporary / test artefacts
+/test/
+/analysis_options.yaml
+/.sync_temp_dir/
 *.tmp
 *.bak
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite3-shm
+*.sqlite3-wal
 /tmp/
 /screenshots/
 /test-results/
