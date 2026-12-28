@@ -205,10 +205,19 @@ void main() {
               : object(jsonDecode(raw));
           if (request.method == 'POST') {
             posts.add((path: path, body: body));
+            request.response.write(jsonEncode({'ok': true}));
           } else if (request.method == 'PUT') {
             puts.add((path: path, query: q, body: body));
+            request.response.write(
+              jsonEncode({
+                if (body['position'] != null) 'position': body['position'],
+                'selected': null,
+                'tracks': <Object>[],
+              }),
+            );
+          } else {
+            request.response.write(jsonEncode({'ok': true}));
           }
-          request.response.write(jsonEncode({'ok': true}));
         }
         await request.response.close();
       });
@@ -335,6 +344,9 @@ void main() {
                 'name': '离线操作作品',
                 'feedback': serverSeen ? 'seen' : null,
                 'watch_later': serverLater,
+                'play_count': playPosts,
+                'play_seconds': uploadedDelta ?? 0.0,
+                'seek_count': 0,
               }),
             );
           } else {
@@ -357,7 +369,17 @@ void main() {
           } else if (path == '/api/activity') {
             uploadedDelta = (body['delta'] as num?)?.toDouble();
           }
-          request.response.write(jsonEncode({'ok': true}));
+          if (request.method == 'PUT' && path == '/api/player/memory') {
+            request.response.write(
+              jsonEncode({
+                if (body['position'] != null) 'position': body['position'],
+                'selected': null,
+                'tracks': <Object>[],
+              }),
+            );
+          } else {
+            request.response.write(jsonEncode({'ok': true}));
+          }
         }
         await request.response.close();
       });
@@ -663,7 +685,14 @@ void main() {
         if (request.method == 'GET') {
           if (path == '/api/item') {
             request.response.write(
-              jsonEncode({'id': 88, 'name': '片', 'feedback': null}),
+              jsonEncode({
+                'id': 88,
+                'name': '片',
+                'feedback': null,
+                'play_count': playCalls,
+                'play_seconds': totalActivityDelta,
+                'seek_count': 0,
+              }),
             );
           } else {
             request.response.write(
@@ -678,8 +707,8 @@ void main() {
           if (path == '/api/play') {
             if (failThirdPlay && playCalls == 2) {
               failThirdPlay = false;
-              request.response.statusCode = 503;
-              request.response.write(jsonEncode({'error': 'busy'}));
+              request.response.statusCode = 400;
+              request.response.write(jsonEncode({'error': 'rejected'}));
               await request.response.close();
               return;
             }
@@ -691,7 +720,17 @@ void main() {
             }
             totalActivityDelta += (body['delta'] as num?)?.toDouble() ?? 0;
           }
-          request.response.write(jsonEncode({'ok': true}));
+          if (request.method == 'PUT' && path == '/api/player/memory') {
+            request.response.write(
+              jsonEncode({
+                if (body['position'] != null) 'position': body['position'],
+                'selected': null,
+                'tracks': <Object>[],
+              }),
+            );
+          } else {
+            request.response.write(jsonEncode({'ok': true}));
+          }
         }
         await request.response.close();
       });
@@ -828,7 +867,21 @@ void main() {
         }
       } else {
         posts.add('${request.method} $path?${request.uri.query}');
-        request.response.write(jsonEncode({'ok': true}));
+        final raw = await utf8.decoder.bind(request).join();
+        final body = raw.isEmpty
+            ? <String, dynamic>{}
+            : object(jsonDecode(raw));
+        if (request.method == 'PUT' && path == '/api/player/memory') {
+          request.response.write(
+            jsonEncode({
+              if (body['position'] != null) 'position': body['position'],
+              'selected': null,
+              'tracks': <Object>[],
+            }),
+          );
+        } else {
+          request.response.write(jsonEncode({'ok': true}));
+        }
       }
       await request.response.close();
     });
@@ -846,10 +899,10 @@ void main() {
     // Asset 3 was wrongly inserted with finished=1.
     await db.setSetting('last_sync_at', '1700000000000');
     await db.customStatement(
-      'INSERT INTO playback_progress VALUES (2, 1800000, 3600000, 1, 100)',
+      'INSERT INTO playback_progress (asset_id, position_ms, duration_ms, finished, updated_at) VALUES (2, 1800000, 3600000, 1, 100)',
     );
     await db.customStatement(
-      'INSERT INTO playback_progress VALUES (3, 0, 3600000, 1, 100)',
+      'INSERT INTO playback_progress (asset_id, position_ms, duration_ms, finished, updated_at) VALUES (3, 0, 3600000, 1, 100)',
     );
     await db.customStatement('INSERT INTO saved_works VALUES (?,?,?)', [
       'later',
@@ -917,7 +970,21 @@ void main() {
         }
       } else {
         posts.add('${request.method} $path?${request.uri.query}');
-        request.response.write(jsonEncode({'ok': true}));
+        final raw = await utf8.decoder.bind(request).join();
+        final body = raw.isEmpty
+            ? <String, dynamic>{}
+            : object(jsonDecode(raw));
+        if (request.method == 'PUT' && path == '/api/player/memory') {
+          request.response.write(
+            jsonEncode({
+              if (body['position'] != null) 'position': body['position'],
+              'selected': null,
+              'tracks': <Object>[],
+            }),
+          );
+        } else {
+          request.response.write(jsonEncode({'ok': true}));
+        }
       }
       await request.response.close();
     });
@@ -932,7 +999,7 @@ void main() {
     // Seed an asset beyond page 10 (>2000) with finished=1 and no outbox.
     await db.setSetting('last_sync_at', '1700000000000');
     await db.customStatement(
-      'INSERT INTO playback_progress VALUES (9999, 0, 3600000, 1, 100)',
+      'INSERT INTO playback_progress (asset_id, position_ms, duration_ms, finished, updated_at) VALUES (9999, 0, 3600000, 1, 100)',
     );
 
     await repo.setSyncEnabled(true);
@@ -1221,4 +1288,374 @@ void main() {
     expect(await repo.climaxCount(71), 23);
     expect(await repo.pendingSyncCount(), 0);
   });
+
+  test(
+    'loopback HTTP: commit-before-503, commit-before-invalid-JSON, {} without ack, and 200 error/ok:false stay uncertain and reconcile without double-count',
+    () async {
+      var serverPlays = 1;
+      var serverSecs = 20.0;
+      var serverSeeks = 1;
+      var serverO = 2;
+      var playPosts = 0;
+      var activityPosts = 0;
+      var feedbackPosts = 0;
+      // Mode for the first POST of each endpoint:
+      // '503', 'bad_json', 'empty_json', 'error_json', 'ok_false_json', or 'ok'
+      var mode = '503';
+      var roundResponses = 0;
+      var roundFinished = Completer<void>();
+
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      server.listen((request) async {
+        final path = request.uri.path;
+        if (request.method == 'GET') {
+          request.response.headers.contentType = ContentType.json;
+          if (path == '/api/item') {
+            request.response.write(
+              jsonEncode({
+                'id': 301,
+                'name': '回环故障片',
+                'duration': 3600,
+                'play_count': serverPlays,
+                'play_seconds': serverSecs,
+                'seek_count': serverSeeks,
+                'o_count': serverO,
+              }),
+            );
+          } else {
+            request.response.write(
+              jsonEncode({'items': <Object>[], 'has_more': false}),
+            );
+          }
+          await request.response.close();
+          return;
+        }
+        final raw = await utf8.decoder.bind(request).join();
+        final body = raw.isEmpty ? <String, dynamic>{} : object(jsonDecode(raw));
+        if (request.method == 'PUT' && path == '/api/player/memory') {
+          request.response.headers.contentType = ContentType.json;
+          request.response.write(
+            jsonEncode({
+              'position': body['position'],
+              'selected': null,
+              'tracks': <Object>[],
+            }),
+          );
+          await request.response.close();
+          return;
+        }
+        // Commit BEFORE responding with the fault!
+        if (path == '/api/play') {
+          playPosts++;
+          serverPlays += 1;
+        } else if (path == '/api/activity') {
+          activityPosts++;
+          serverSecs += (body['delta'] as num?)?.toDouble() ?? 0.0;
+          serverSeeks += (body['seeks'] as num?)?.toInt() ?? 0;
+        } else if (path == '/api/feedback') {
+          feedbackPosts++;
+          if (body['kind'] == 'o') serverO += 1;
+        }
+        request.response.headers.contentType = ContentType.json;
+        if (mode == '503') {
+          request.response.statusCode = 503;
+          request.response.write(jsonEncode({'error': 'upstream_busy'}));
+        } else if (mode == 'bad_json') {
+          request.response.statusCode = 200;
+          request.response.write('{"ok":');
+        } else if (mode == 'empty_json') {
+          request.response.statusCode = 200;
+          request.response.write('{}');
+        } else if (mode == 'error_json') {
+          request.response.statusCode = 200;
+          request.response.write(jsonEncode({'error': 'upstream_warning'}));
+        } else if (mode == 'ok_false_json') {
+          request.response.statusCode = 200;
+          request.response.write(jsonEncode({'ok': false}));
+        } else {
+          request.response.statusCode = 200;
+          request.response.write(
+            jsonEncode({
+              'ok': true,
+              if (path == '/api/activity') 'play_seconds': serverSecs,
+              if (path == '/api/activity') 'seek_count': serverSeeks,
+              if (path == '/api/feedback') 'o_count': serverO,
+            }),
+          );
+        }
+        await request.response.close();
+        if (++roundResponses == 3) roundFinished.complete();
+      });
+
+      final api = PeachApi(ServerAddress('127.0.0.1', server.port), 'token');
+      final db = PeachDatabase(NativeDatabase.memory());
+      addTearDown(api.close);
+      addTearDown(db.close);
+      final repo = Repository(api, db);
+      addTearDown(repo.dispose);
+      await repo.setSyncEnabled(true);
+
+      // 1) Commit precedes HTTP 503 -> must remain uncertain (ambiguous), NOT re-POST!
+      mode = '503';
+      await repo.recordPlay(301, 0, '回环故障片');
+      await repo.savePosition(
+        301,
+        120000,
+        3600000,
+        false,
+        syncRemote: true,
+        deltaMs: 25000,
+        seeks: 2,
+      );
+      await repo.recordClimax(301, delta: 1);
+      await roundFinished.future.timeout(const Duration(seconds: 5));
+      expect(playPosts, 1);
+      expect(activityPosts, 1);
+      expect(feedbackPosts, 1);
+      expect(await repo.pendingSyncCount(), 3);
+
+      // Reconcile via GET /api/item -> confirms all 3 without any second POST!
+      mode = 'ok';
+      final r1 = await repo.syncWithPeach();
+      expect(r1.failedWrites, 0);
+      expect(playPosts, 1);
+      expect(activityPosts, 1);
+      expect(feedbackPosts, 1);
+      expect(serverPlays, 2);
+      expect(serverSecs, closeTo(45.0, 0.01));
+      expect(serverSeeks, 3);
+      expect(serverO, 3);
+      expect(await repo.pendingSyncCount(), 0);
+
+      // 2) Commit precedes invalid application/json (Dio FormatException) -> stays uncertain, reconciles without re-POST!
+      mode = 'bad_json';
+      roundResponses = 0;
+      roundFinished = Completer<void>();
+      await repo.recordPlay(301, 0, '回环故障片');
+      await repo.savePosition(
+        301,
+        240000,
+        3600000,
+        false,
+        syncRemote: true,
+        deltaMs: 15000,
+        seeks: 1,
+      );
+      await repo.recordClimax(301, delta: 1);
+      await roundFinished.future.timeout(const Duration(seconds: 5));
+      expect(playPosts, 2);
+      expect(activityPosts, 2);
+      expect(feedbackPosts, 2);
+      expect(await repo.pendingSyncCount(), 3);
+
+      mode = 'ok';
+      final r2 = await repo.syncWithPeach();
+      expect(r2.failedWrites, 0);
+      expect(playPosts, 2);
+      expect(activityPosts, 2);
+      expect(feedbackPosts, 2);
+      expect(serverPlays, 3);
+      expect(serverSecs, closeTo(60.0, 0.01));
+      expect(serverSeeks, 4);
+      expect(serverO, 4);
+      expect(await repo.pendingSyncCount(), 0);
+
+      // 3) Unexpected HTTP 200 JSON {} without positive ack (`ok: true`) -> must NOT confirm and must NOT blindly re-POST!
+      mode = 'empty_json';
+      roundResponses = 0;
+      roundFinished = Completer<void>();
+      await repo.recordPlay(301, 0, '回环故障片');
+      await repo.savePosition(
+        301,
+        360000,
+        3600000,
+        false,
+        syncRemote: true,
+        deltaMs: 10000,
+        seeks: 1,
+      );
+      await repo.recordClimax(301, delta: 1);
+      await roundFinished.future.timeout(const Duration(seconds: 5));
+      expect(playPosts, 3);
+      expect(activityPosts, 3);
+      expect(feedbackPosts, 3);
+      expect(await repo.pendingSyncCount(), 3);
+
+      mode = 'ok';
+      final r3 = await repo.syncWithPeach();
+      expect(r3.failedWrites, 0);
+      expect(playPosts, 3);
+      expect(activityPosts, 3);
+      expect(feedbackPosts, 3);
+      expect(serverPlays, 4);
+      expect(serverSecs, closeTo(70.0, 0.01));
+      expect(serverSeeks, 5);
+      expect(serverO, 5);
+      expect(await repo.pendingSyncCount(), 0);
+
+      // 4) Commit precedes HTTP 200 with unrecognized error object -> stays uncertain, reconciles without re-POST!
+      mode = 'error_json';
+      roundResponses = 0;
+      roundFinished = Completer<void>();
+      await repo.recordPlay(301, 0, '回环故障片');
+      await repo.savePosition(
+        301,
+        480000,
+        3600000,
+        false,
+        syncRemote: true,
+        deltaMs: 12000,
+        seeks: 1,
+      );
+      await repo.recordClimax(301, delta: 1);
+      await roundFinished.future.timeout(const Duration(seconds: 5));
+      expect(playPosts, 4);
+      expect(activityPosts, 4);
+      expect(feedbackPosts, 4);
+      expect(await repo.pendingSyncCount(), 3);
+
+      mode = 'ok';
+      final r4 = await repo.syncWithPeach();
+      expect(r4.failedWrites, 0);
+      expect(playPosts, 4);
+      expect(activityPosts, 4);
+      expect(feedbackPosts, 4);
+      expect(serverPlays, 5);
+      expect(serverSecs, closeTo(82.0, 0.01));
+      expect(serverSeeks, 6);
+      expect(serverO, 6);
+      expect(await repo.pendingSyncCount(), 0);
+
+      // 5) Commit precedes HTTP 200 with ok:false -> stays uncertain, reconciles without re-POST!
+      mode = 'ok_false_json';
+      roundResponses = 0;
+      roundFinished = Completer<void>();
+      await repo.recordPlay(301, 0, '回环故障片');
+      await repo.savePosition(
+        301,
+        600000,
+        3600000,
+        false,
+        syncRemote: true,
+        deltaMs: 8000,
+        seeks: 1,
+      );
+      await repo.recordClimax(301, delta: 1);
+      await roundFinished.future.timeout(const Duration(seconds: 5));
+      expect(playPosts, 5);
+      expect(activityPosts, 5);
+      expect(feedbackPosts, 5);
+      expect(await repo.pendingSyncCount(), 3);
+
+      mode = 'ok';
+      final r5 = await repo.syncWithPeach();
+      expect(r5.failedWrites, 0);
+      expect(playPosts, 5);
+      expect(activityPosts, 5);
+      expect(feedbackPosts, 5);
+      expect(serverPlays, 6);
+      expect(serverSecs, closeTo(90.0, 0.01));
+      expect(serverSeeks, 7);
+      expect(serverO, 7);
+      expect(await repo.pendingSyncCount(), 0);
+    },
+  );
+
+  test(
+    '首次高潮补传与远端归零校验将显式 o_count:null 视为 0，缺失或畸形字段仍延迟',
+    () async {
+      var serverO80 = 0;
+      var o80Posts = 0;
+      var o81Posts = 0;
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      server.listen((request) async {
+        final path = request.uri.path;
+        final q = request.uri.queryParameters;
+        request.response.headers.contentType = ContentType.json;
+        if (request.method == 'POST' && path == '/api/feedback') {
+          final body = object(
+            jsonDecode(await utf8.decoder.bind(request).join()),
+          );
+          final id = integer(body['id']);
+          if (id == 80 && body['kind'] == 'o') {
+            o80Posts++;
+            serverO80++;
+          } else if (id == 81 && body['kind'] == 'o') {
+            o81Posts++;
+          }
+          request.response.write(
+            jsonEncode({'ok': true, 'o_count': id == 80 ? serverO80 : 0}),
+          );
+        } else if (path == '/api/item') {
+          final id = int.parse(q['id']!);
+          if (id == 80) {
+            // Fresh Peach item with explicit null before first POST.
+            request.response.write(
+              jsonEncode({
+                'id': 80,
+                'name': '显式 null 补传片',
+                'o_count': serverO80 == 0 ? null : serverO80,
+              }),
+            );
+          } else if (id == 81) {
+            // Missing o_count key -> must remain deferred!
+            request.response.write(jsonEncode({'id': 81, 'name': '缺失字段片'}));
+          } else if (id == 82) {
+            // Explicit null for zero-verification -> clears stale local count to 0.
+            request.response.write(
+              jsonEncode({'id': 82, 'name': '显式 null 归零片', 'o_count': null}),
+            );
+          } else {
+            // Malformed o_count for zero-verification -> must remain deferred!
+            request.response.write(
+              jsonEncode({'id': 83, 'name': '畸形字段片', 'o_count': 'bad'}),
+            );
+          }
+        } else {
+          request.response.write(
+            jsonEncode({'items': <Object>[], 'has_more': false}),
+          );
+        }
+        await request.response.close();
+      });
+
+      final api = PeachApi(ServerAddress('127.0.0.1', server.port), 'token');
+      final db = PeachDatabase(NativeDatabase.memory());
+      addTearDown(api.close);
+      addTearDown(db.close);
+      final repo = Repository(api, db);
+      addTearDown(repo.dispose);
+
+      // 1) Record local o with sync OFF, then enable sync against explicit null & missing key.
+      expect(await repo.recordClimax(80, delta: 1), 1);
+      expect(await repo.recordClimax(80, delta: 1), 2);
+      expect(await repo.recordClimax(81, delta: 1), 1);
+      await repo.setSyncEnabled(true);
+      final r1 = await repo.syncWithPeach();
+      expect(o80Posts, 2);
+      expect(serverO80, 2);
+      expect(await repo.climaxCount(80), 2);
+      // Missing o_count must stay deferred (no POST, counted as failedWrite).
+      expect(o81Posts, 0);
+      expect(await repo.climaxCount(81), 1);
+      expect(r1.failedWrites, 1);
+
+      // 2) Previously synced local counts omitted from empty flagged list:
+      // explicit null (82) verifies to 0; malformed 'bad' (83) stays deferred!
+      await db.setSetting('last_sync_at', '1700000000000');
+      await db.customStatement(
+        'INSERT OR REPLACE INTO asset_climax VALUES (82, 2, 100)',
+      );
+      await db.customStatement(
+        'INSERT OR REPLACE INTO asset_climax VALUES (83, 2, 100)',
+      );
+      await repo.syncWithPeach();
+      expect(await repo.climaxCount(82), 0);
+      expect(await repo.climaxCount(83), 2);
+    },
+  );
 }

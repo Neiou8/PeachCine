@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:drift/native.dart';
@@ -26,6 +28,9 @@ class _FakeSubtitleStatsApi extends PeachApi {
     this.wantsHandler,
     this.playHandler,
     this.activityHandler,
+    this.feedbackHandler,
+    this.putMemoryHandler,
+    this.recentHandler,
     this.failStats = false,
   }) : super(server ?? ServerAddress('127.0.0.1', 8900), 'token');
 
@@ -39,6 +44,10 @@ class _FakeSubtitleStatsApi extends PeachApi {
   final Future<Json> Function()? wantsHandler;
   final Future<Json> Function(Json body)? playHandler;
   final Future<Json> Function(Json body)? activityHandler;
+  final Future<Json> Function(Json body)? feedbackHandler;
+  final Future<Json> Function(Json body, Map<String, dynamic> params)?
+  putMemoryHandler;
+  final Future<Json> Function()? recentHandler;
   final bool failStats;
 
   final List<String> getPaths = [];
@@ -51,8 +60,14 @@ class _FakeSubtitleStatsApi extends PeachApi {
     ResponseType? type,
   }) async {
     getPaths.add(path);
-    if (path.startsWith('/api/subtitles/subtitlecat/') &&
+    if (path == '/api/subtitles/subtitlecat/' &&
         type == ResponseType.plain) {
+      if (downloadHandler != null) {
+        return (await downloadHandler!(path, params)) as T?;
+      }
+      return 'WEBVTT\n\n00:00:01.000 --> 00:00:03.000\n你好世界\n' as T;
+    }
+    if (path.startsWith('/api/subtitles/') && type == ResponseType.plain) {
       if (downloadHandler != null) {
         return (await downloadHandler!(path, params)) as T?;
       }
@@ -116,6 +131,9 @@ class _FakeSubtitleStatsApi extends PeachApi {
         'name': '测试影片',
         'medium': 'video',
         'duration': 3600,
+        'play_count': 0,
+        'play_seconds': 0.0,
+        'seek_count': 0,
         'o_count': 0,
       };
     }
@@ -169,6 +187,9 @@ class _FakeSubtitleStatsApi extends PeachApi {
       if (wantsHandler != null) return wantsHandler!();
       return {'items': const [], 'has_more': false};
     }
+    if (path == '/api/player/recent' && recentHandler != null) {
+      return recentHandler!();
+    }
     if (path == '/api/items' ||
         path == '/api/player/recent' ||
         path == '/api/related') {
@@ -193,6 +214,9 @@ class _FakeSubtitleStatsApi extends PeachApi {
     if (path == '/api/activity' && activityHandler != null) {
       return activityHandler!(body);
     }
+    if (path == '/api/feedback' && feedbackHandler != null) {
+      return feedbackHandler!(body);
+    }
     return {'ok': true};
   }
 
@@ -207,6 +231,16 @@ class _FakeSubtitleStatsApi extends PeachApi {
     if (violation != null) throw PeachFailure(violation);
     if (!writeGate()) throw const PeachFailure('Peach 同步已关闭');
     writes.add(('PUT', path, Map<String, dynamic>.from(body)));
+    if (path == '/api/player/memory' && putMemoryHandler != null) {
+      return putMemoryHandler!(body, params);
+    }
+    if (path == '/api/player/memory') {
+      return {
+        if (body['position'] != null) 'position': body['position'],
+        'selected': null,
+        'tracks': <Object>[],
+      };
+    }
     return {'ok': true};
   }
 }
@@ -1811,6 +1845,1519 @@ void main() {
         addTearDown(repoB.dispose);
         addTearDown(apiB.close);
         expect(await repoB.savedKeys('want'), isEmpty);
+      },
+    );
+  });
+
+  group('预发布回归：进程中断出队、独立续播与切服字幕隔离', () {
+    test(
+      '1) 进程在 play / activity / o / o-undo POST 在途中断后，新 Repository 对账不重复计数且保留新增量，权威拒收可恢复，缺字段延后不产生不可对账记录',
+      () async {
+        final db = PeachDatabase(NativeDatabase.memory());
+        addTearDown(db.close);
+
+        // --- A. 模拟进程死亡：POST 发出后服务端已入账，但进程在收包前被杀 ---
+        var serverPlays = 2;
+        var serverSecs = 100.0;
+        var serverSeeks = 4;
+        var serverO = 3;
+        var playPosts = 0;
+        var activityPosts = 0;
+        var feedbackPosts = 0;
+
+        final playHang = Completer<Json>();
+        final actHang = Completer<Json>();
+        final oHang = Completer<Json>();
+        final playStarted = Completer<void>();
+        final actStarted = Completer<void>();
+        final oStarted = Completer<void>();
+
+        final apiDead = _FakeSubtitleStatsApi(
+          itemHandler: (id) async => {
+            'id': id,
+            'code': 'KILL-$id',
+            'name': '进程中断片',
+            'medium': 'video',
+            'duration': 3600,
+            'play_count': serverPlays,
+            'play_seconds': serverSecs,
+            'seek_count': serverSeeks,
+            'o_count': serverO,
+          },
+          playHandler: (_) async {
+            playPosts++;
+            serverPlays += 1;
+            if (!playStarted.isCompleted) playStarted.complete();
+            return playHang.future;
+          },
+          activityHandler: (body) async {
+            activityPosts++;
+            serverSecs += (body['delta'] as num).toDouble();
+            serverSeeks += (body['seeks'] as num).toInt();
+            if (!actStarted.isCompleted) actStarted.complete();
+            return actHang.future;
+          },
+          feedbackHandler: (body) async {
+            feedbackPosts++;
+            if (body['kind'] == 'o') serverO += 1;
+            if (body['kind'] == 'o-undo' && serverO > 0) serverO -= 1;
+            if (!oStarted.isCompleted) oStarted.complete();
+            return oHang.future;
+          },
+        );
+        final repoDead = Repository(apiDead, db);
+        addTearDown(apiDead.close);
+        await repoDead.setSyncEnabled(true);
+
+        // 发起 3 类增量写入并等待 POST 均已在途
+        await repoDead.recordPlay(101, 0, '进程中断片');
+        await repoDead.savePosition(
+          101,
+          300000,
+          3600000,
+          false,
+          syncRemote: true,
+          deltaMs: 30000,
+          seeks: 2,
+        );
+        await repoDead.recordClimax(101, delta: 1);
+        await Future.wait([
+          playStarted.future,
+          actStarted.future,
+          oStarted.future,
+        ]);
+
+        // 模拟进程直接被杀（销毁旧 repo，不完成在途 Future）
+        repoDead.dispose();
+
+        // 重启后创建全新的 Repository；先模拟服务端仍返回旧计数（不得误判未送达而重发）
+        var returnAdvanced = false;
+        final apiFresh = _FakeSubtitleStatsApi(
+          itemHandler: (id) async => {
+            'id': id,
+            'code': 'KILL-$id',
+            'name': '进程中断片',
+            'medium': 'video',
+            'duration': 3600,
+            'play_count': returnAdvanced ? serverPlays : 2,
+            'play_seconds': returnAdvanced ? serverSecs : 100.0,
+            'seek_count': returnAdvanced ? serverSeeks : 4,
+            'o_count': returnAdvanced ? serverO : 3,
+          },
+          playHandler: (_) async {
+            playPosts++;
+            serverPlays += 1;
+            return {'ok': true};
+          },
+          activityHandler: (body) async {
+            activityPosts++;
+            serverSecs += (body['delta'] as num).toDouble();
+            serverSeeks += (body['seeks'] as num).toInt();
+            return {
+              'ok': true,
+              'play_seconds': serverSecs,
+              'seek_count': serverSeeks,
+            };
+          },
+          feedbackHandler: (body) async {
+            feedbackPosts++;
+            if (body['kind'] == 'o') serverO += 1;
+            if (body['kind'] == 'o-undo' && serverO > 0) serverO -= 1;
+            return {'ok': true, 'o_count': serverO};
+          },
+        );
+        final repoFresh = Repository(apiFresh, db);
+        addTearDown(repoFresh.dispose);
+        addTearDown(apiFresh.close);
+        await repoFresh.setSyncEnabled(true);
+
+        // 旧计数绝不触发重发，且队列保持 3 条待对账
+        final staleReport = await repoFresh.syncWithPeach();
+        expect(staleReport.failedWrites, greaterThanOrEqualTo(3));
+        expect(playPosts, 1);
+        expect(activityPosts, 1);
+        expect(feedbackPosts, 1);
+        expect(await repoFresh.pendingSyncCount(), 3);
+
+        // 在待对账期间用户新增 genuinely new pending work
+        await repoFresh.savePosition(
+          101,
+          360000,
+          3600000,
+          false,
+          syncRemote: false,
+          deltaMs: 15000,
+          seeks: 1,
+        );
+
+        // 服务端返回推进后的真实计数 -> 确认旧批次且不重发旧批次，仅补发新的 15s / 1 seek
+        returnAdvanced = true;
+        final confirmedReport = await repoFresh.syncWithPeach();
+        expect(confirmedReport.failedWrites, 0);
+        expect(playPosts, 1);
+        expect(serverPlays, 3);
+        expect(activityPosts, 2);
+        expect(serverSecs, closeTo(145.0, 0.01));
+        expect(serverSeeks, 7);
+        expect(feedbackPosts, 1);
+        expect(serverO, 4);
+        expect(await repoFresh.pendingSyncCount(), 0);
+
+        // --- A2. 验证 o-undo 同样具备进程中断耐受性 ---
+        final undoHang = Completer<Json>();
+        final undoStarted = Completer<void>();
+        var undoPosts = 0;
+        var serverUndoO = 4;
+        final apiUndoDead = _FakeSubtitleStatsApi(
+          itemHandler: (id) async => {
+            'id': id,
+            'code': 'UNDO-$id',
+            'name': '撤销中断片',
+            'medium': 'video',
+            'duration': 3600,
+            'play_count': 1,
+            'play_seconds': 0.0,
+            'seek_count': 0,
+            'o_count': serverUndoO,
+          },
+          feedbackHandler: (body) async {
+            undoPosts++;
+            if (body['kind'] == 'o-undo' && serverUndoO > 0) serverUndoO--;
+            if (!undoStarted.isCompleted) undoStarted.complete();
+            return undoHang.future;
+          },
+        );
+        final repoUndoDead = Repository(apiUndoDead, db);
+        addTearDown(apiUndoDead.close);
+        await repoUndoDead.setSyncEnabled(true);
+        await repoUndoDead.recordClimax(101, delta: -1);
+        await undoStarted.future;
+        repoUndoDead.dispose();
+
+        var undoAdvanced = false;
+        final apiUndoFresh = _FakeSubtitleStatsApi(
+          itemHandler: (id) async => {
+            'id': id,
+            'code': 'UNDO-$id',
+            'name': '撤销中断片',
+            'medium': 'video',
+            'duration': 3600,
+            'play_count': 1,
+            'play_seconds': 0.0,
+            'seek_count': 0,
+            'o_count': undoAdvanced ? serverUndoO : 4,
+          },
+          feedbackHandler: (_) async {
+            undoPosts++;
+            return {'ok': true, 'o_count': serverUndoO};
+          },
+        );
+        final repoUndoFresh = Repository(apiUndoFresh, db);
+        addTearDown(repoUndoFresh.dispose);
+        addTearDown(apiUndoFresh.close);
+        await repoUndoFresh.setSyncEnabled(true);
+
+        final undoStale = await repoUndoFresh.syncWithPeach();
+        expect(undoStale.failedWrites, greaterThanOrEqualTo(1));
+        expect(undoPosts, 1);
+        expect(await repoUndoFresh.pendingSyncCount(), 1);
+
+        undoAdvanced = true;
+        final undoDone = await repoUndoFresh.syncWithPeach();
+        expect(undoDone.failedWrites, 0);
+        expect(undoPosts, 1);
+        expect(serverUndoO, 3);
+        expect(await repoUndoFresh.climaxCount(101), 3);
+        expect(await repoUndoFresh.pendingSyncCount(), 0);
+
+        // --- B. 权威拒收（HTTP 409 只读）必须还原已暂存批次，后续可正常补发 ---
+        var reject409 = true;
+        var play409Calls = 0;
+        var o409Calls = 0;
+        var server409Plays = 0;
+        var server409O = 1;
+        final api409 = _FakeSubtitleStatsApi(
+          itemHandler: (id) async => {
+            'id': id,
+            'code': 'RO-$id',
+            'name': '只读恢复片',
+            'medium': 'video',
+            'duration': 3600,
+            'play_count': server409Plays,
+            'play_seconds': 0.0,
+            'seek_count': 0,
+            'o_count': server409O,
+          },
+          playHandler: (_) async {
+            play409Calls++;
+            if (reject409) {
+              throw const PeachFailure('read-only', status: 409);
+            }
+            server409Plays++;
+            return {'ok': true};
+          },
+          feedbackHandler: (body) async {
+            o409Calls++;
+            if (reject409) {
+              throw const PeachFailure('read-only', status: 409);
+            }
+            if (body['kind'] == 'o-undo' && server409O > 0) server409O--;
+            return {'ok': true, 'o_count': server409O};
+          },
+        );
+        final repo409 = Repository(api409, db);
+        addTearDown(repo409.dispose);
+        addTearDown(api409.close);
+        await repo409.setSyncEnabled(true);
+        await db.customStatement(
+          'INSERT OR REPLACE INTO asset_climax VALUES (102, 1, ?)',
+          [db.now],
+        );
+
+        await repo409.recordPlay(102, 0, '只读恢复片');
+        await repo409.recordClimax(102, delta: -1);
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(play409Calls, 1);
+        expect(o409Calls, 1);
+        expect(repo409.serverReadOnly, isTrue);
+
+        // 恢复可写后同步：因为 409 已还原到 pending，能正常重新 POST 并入账
+        reject409 = false;
+        final afterRo = await repo409.syncWithPeach();
+        expect(afterRo.failedWrites, 0);
+        expect(afterRo.readOnly, isFalse);
+        expect(server409Plays, 1);
+        expect(server409O, 0);
+        expect(await repo409.pendingSyncCount(), 0);
+
+        // --- C. /api/item 缺失必需字段时必须延后 POST，绝不创建不可对账记录 ---
+        var missingFieldPosts = 0;
+        final apiMissing = _FakeSubtitleStatsApi(
+          itemHandler: (id) async => {
+            'id': id,
+            'code': 'MISS-$id',
+            'name': '缺字段片',
+            'medium': 'video',
+            'duration': 3600,
+            // 故意省略 play_count / play_seconds / seek_count / o_count
+          },
+          playHandler: (_) async {
+            missingFieldPosts++;
+            return {'ok': true};
+          },
+          activityHandler: (_) async {
+            missingFieldPosts++;
+            return {'ok': true};
+          },
+          feedbackHandler: (_) async {
+            missingFieldPosts++;
+            return {'ok': true};
+          },
+        );
+        final repoMissing = Repository(apiMissing, db);
+        addTearDown(repoMissing.dispose);
+        addTearDown(apiMissing.close);
+        await repoMissing.setSyncEnabled(true);
+
+        await repoMissing.recordPlay(103, 0, '缺字段片');
+        await repoMissing.savePosition(
+          103,
+          60000,
+          3600000,
+          false,
+          syncRemote: true,
+          deltaMs: 10000,
+          seeks: 1,
+        );
+        await repoMissing.recordClimax(103, delta: 1);
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+
+        expect(missingFieldPosts, 0);
+        // 续播检查点 PUT /api/player/memory 不依赖统计字段，应已独立同步成功
+        expect(
+          apiMissing.writes.where((w) => w.$2 == '/api/player/memory'),
+          isNotEmpty,
+        );
+      },
+    );
+
+    test(
+      '2) 同作品旧活动待对账未确认时，较新的续播检查点仍能独立同步，且保留并发晚到更新与旧队列兼容',
+      () async {
+        final db = PeachDatabase(NativeDatabase.memory());
+        addTearDown(db.close);
+
+        var activityCalls = 0;
+        final putSeconds = <double>[];
+        var serverSecs = 0.0;
+        var serverSeeks = 0;
+        Completer<Json>? itemGate;
+
+        final api = _FakeSubtitleStatsApi(
+          itemHandler: (id) async {
+            final gate = itemGate;
+            if (gate != null && !gate.isCompleted) {
+              return gate.future;
+            }
+            return {
+              'id': id,
+              'code': 'RES-$id',
+              'name': '独立续播片',
+              'medium': 'video',
+              'duration': 3600,
+              'play_count': 1,
+              'play_seconds': serverSecs,
+              'seek_count': serverSeeks,
+              'o_count': 0,
+            };
+          },
+          activityHandler: (_) async {
+            activityCalls++;
+            throw const PeachFailure(
+              offlineMessage,
+              offline: true,
+              uncertain: true,
+            );
+          },
+          putMemoryHandler: (body, params) async {
+            final pos = object(body['position']);
+            putSeconds.add((pos['seconds'] as num).toDouble());
+            return {
+              'position': body['position'],
+              'selected': null,
+              'tracks': <Object>[],
+            };
+          },
+        );
+        final repo = Repository(api, db);
+        addTearDown(repo.dispose);
+        addTearDown(api.close);
+        await repo.setSyncEnabled(true);
+
+        // 首次播放 45s 遇到 uncertain，进入未确认 ambiguous 态（此时已推送 600s 续播点）
+        await repo.savePosition(
+          201,
+          600000,
+          3600000,
+          false,
+          syncRemote: true,
+          deltaMs: 45000,
+          seeks: 2,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(activityCalls, 1);
+        expect(putSeconds, [600.0]);
+
+        // 用户继续拖拽到 1200s（不带新 delta），尽管旧活动未确认，新续播点必须能独立同步！
+        await repo.savePosition(
+          201,
+          1200000,
+          3600000,
+          false,
+          syncRemote: true,
+          deltaMs: 0,
+          seeks: 0,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(putSeconds, [600.0, 1200.0]);
+        expect(activityCalls, 1);
+
+        // 模拟 GET /api/item 对账在途期间又来了更新的 1800s 续播检查点（syncRemote: false）
+        itemGate = Completer<Json>();
+        final syncFuture = repo.syncWithPeach();
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        await repo.savePosition(
+          201,
+          1800000,
+          3600000,
+          false,
+          syncRemote: false,
+          deltaMs: 0,
+          seeks: 0,
+        );
+        itemGate.complete({
+          'id': 201,
+          'code': 'RES-201',
+          'name': '独立续播片',
+          'medium': 'video',
+          'duration': 3600,
+          'play_count': 1,
+          'play_seconds': 0.0,
+          'seek_count': 0,
+          'o_count': 0,
+        });
+        final report = await syncFuture;
+        // 活动仍未确认（不重发），但晚到的 1800s 续播点已被同步出去！
+        expect(report.failedWrites, greaterThan(0));
+        expect(activityCalls, 1);
+        expect(putSeconds, contains(1800.0));
+        expect(await repo.pendingSyncCount(), 1);
+
+        // 服务端确认 45s / 2 seeks 后，对账完成清空队列且不再重复发活动
+        itemGate = null;
+        serverSecs = 45.0;
+        serverSeeks = 2;
+        final doneReport = await repo.syncWithPeach();
+        expect(doneReport.failedWrites, 0);
+        expect(activityCalls, 1);
+        expect(await repo.pendingSyncCount(), 0);
+      },
+    );
+
+    test(
+      '3) 切服途中晚到的旧服在线字幕下载与远端字幕拉取不得写入 subtitle_cache 或返回旧内容，且新服离线缓存正常',
+      () async {
+        final db = PeachDatabase(NativeDatabase.memory());
+        addTearDown(db.close);
+
+        final onlineGate = Completer<String>();
+        final trackGate = Completer<String>();
+        final apiA = _FakeSubtitleStatsApi(
+          server: ServerAddress('127.0.0.1', 8900),
+          downloadHandler: (path, _) {
+            if (path.contains('/subtitlecat/')) return onlineGate.future;
+            return trackGate.future;
+          },
+        );
+        final apiB = _FakeSubtitleStatsApi(
+          server: ServerAddress('127.0.0.1', 8901),
+          downloadHandler: (path, _) async =>
+              'WEBVTT\n\n00:00:01.000 --> 00:00:03.000\n新服字幕内容\n',
+        );
+        final repoA = Repository(apiA, db);
+        final repoB = Repository(apiB, db);
+        addTearDown(repoA.dispose);
+        addTearDown(repoB.dispose);
+        addTearDown(apiA.close);
+        addTearDown(apiB.close);
+
+        await db.customStatement(
+          "INSERT OR REPLACE INTO server_config VALUES (1,'127.0.0.1',8900,'http',?)",
+          [db.now],
+        );
+
+        // 在 A 服发起在线字幕下载与远端内置字幕拉取并挂起
+        final deferredOnline = repoA.downloadOnlineSubtitle(
+          501,
+          'oldSub1',
+          const OnlineSubtitleFile(
+            index: 0,
+            name: 'old.srt',
+            language: 'zh-Hans',
+            playable: true,
+          ),
+          displayName: '旧服影片',
+        );
+        final deferredTrack = repoA.subtitle(
+          501,
+          SubtitleTrack({
+            'id': 'sub-0',
+            'label': '旧服内挂',
+            'src': '/api/subtitles/501/0',
+            'playable': true,
+          }),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        // 切服到 B：销毁 repoA，清空缓存并切换 server_config 为 8901
+        repoA.dispose();
+        await db.clearCache();
+        await db.customStatement(
+          "INSERT OR REPLACE INTO server_config VALUES (1,'127.0.0.1',8901,'http',?)",
+          [db.now],
+        );
+
+        // 放行旧服两条晚到回包
+        onlineGate.complete(
+          'WEBVTT\n\n00:00:01.000 --> 00:00:03.000\n旧服在线字幕\n',
+        );
+        trackGate.complete(
+          'WEBVTT\n\n00:00:01.000 --> 00:00:03.000\n旧服内挂字幕\n',
+        );
+
+        // 旧服调用不得返回旧内容给 UI，且不得写入 subtitle_cache
+        await expectLater(deferredOnline, throwsA(isA<PeachFailure>()));
+        expect(await deferredTrack, isNull);
+        expect(await repoB.cachedOnlineSubtitles(501), isEmpty);
+        expect(await repoB.cachedSubtitle(501, 'sub-0'), isNull);
+        expect(await repoA.cachedOnlineSubtitles(501), isEmpty);
+        expect(await repoA.cachedSubtitle(501, 'sub-0'), isNull);
+
+        // 新服 B 正常下载并离线复用 subtitle_cache
+        final bSub = await repoB.downloadOnlineSubtitle(
+          501,
+          'newSub1',
+          const OnlineSubtitleFile(
+            index: 0,
+            name: 'new.srt',
+            language: 'zh-Hans',
+            playable: true,
+          ),
+          displayName: '新服影片',
+        );
+        expect(bSub.text, contains('新服字幕内容'));
+        final bCached = await repoB.cachedOnlineSubtitles(501);
+        expect(bCached, hasLength(1));
+        expect(await repoB.subtitle(501, bCached.first), contains('新服字幕内容'));
+      },
+    );
+
+    test(
+      '4) Peach 全新条目的显式 null 计数字段按 0 解析可正常同步，缺失或畸形字段仍延后不发',
+      () async {
+        final db = PeachDatabase(NativeDatabase.memory());
+        addTearDown(db.close);
+
+        // Fresh Peach item shape: play_count=0 (or null), play_seconds/seek_count/o_count/max_reached/leave_ratio=null
+        var freshPlays = 0;
+        double? freshSecs;
+        int? freshSeeks;
+        int? freshO;
+        var badFieldPosts = 0;
+
+        final api = _FakeSubtitleStatsApi(
+          itemHandler: (id) async {
+            if (id == 601) {
+              return {
+                'id': 601,
+                'code': 'FRESH-601',
+                'name': '全新影片',
+                'medium': 'video',
+                'duration': 3600,
+                'play_count': freshPlays == 0 ? null : freshPlays,
+                'play_seconds': freshSecs,
+                'seek_count': freshSeeks,
+                'o_count': freshO,
+                'max_reached': null,
+                'leave_ratio': null,
+              };
+            }
+            // id == 602: malformed values (negative / wrong type)
+            return {
+              'id': 602,
+              'code': 'BAD-602',
+              'name': '畸形字段片',
+              'medium': 'video',
+              'duration': 3600,
+              'play_count': -1,
+              'play_seconds': 'not-a-number',
+              'seek_count': -3,
+              'o_count': 'bad',
+            };
+          },
+          playHandler: (body) async {
+            if (body['id'] == 602) {
+              badFieldPosts++;
+              return {'ok': true};
+            }
+            freshPlays += 1;
+            return {'ok': true};
+          },
+          activityHandler: (body) async {
+            if (body['id'] == 602) {
+              badFieldPosts++;
+              return {'ok': true};
+            }
+            freshSecs = (freshSecs ?? 0.0) + (body['delta'] as num).toDouble();
+            freshSeeks = (freshSeeks ?? 0) + (body['seeks'] as num).toInt();
+            return {
+              'ok': true,
+              'play_seconds': freshSecs,
+              'seek_count': freshSeeks,
+            };
+          },
+          feedbackHandler: (body) async {
+            if (body['id'] == 602) {
+              badFieldPosts++;
+              return {'ok': true};
+            }
+            if (body['kind'] == 'o') freshO = (freshO ?? 0) + 1;
+            return {'ok': true, 'o_count': freshO};
+          },
+        );
+        final repo = Repository(api, db);
+        addTearDown(repo.dispose);
+        addTearDown(api.close);
+        await repo.setSyncEnabled(true);
+
+        // Fresh item (601) with explicit null counters must sync cleanly!
+        await repo.recordPlay(601, 0, '全新影片');
+        await repo.savePosition(
+          601,
+          90000,
+          3600000,
+          false,
+          syncRemote: true,
+          deltaMs: 30000,
+          seeks: 2,
+        );
+        await repo.recordClimax(601, delta: 1);
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+
+        expect(freshPlays, 1);
+        expect(freshSecs, closeTo(30.0, 0.01));
+        expect(freshSeeks, 2);
+        expect(freshO, 1);
+        expect(await repo.pendingSyncCount(), 0);
+
+        // Malformed item (602) must still defer all additive writes!
+        await repo.recordPlay(602, 0, '畸形字段片');
+        await repo.savePosition(
+          602,
+          90000,
+          3600000,
+          false,
+          syncRemote: true,
+          deltaMs: 10000,
+          seeks: 1,
+        );
+        await repo.recordClimax(602, delta: 1);
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+        expect(badFieldPosts, 0);
+      },
+    );
+
+    test(
+      '5) 发送前强制拉取新鲜基线不复用缓存计数，避免他端先增量导致断连误判已入账',
+      () async {
+        final db = PeachDatabase(NativeDatabase.memory());
+        addTearDown(db.close);
+
+        var serverPlays = 1;
+        var serverSecs = 10.0;
+        var serverSeeks = 1;
+        var serverO = 1;
+        var playPosts = 0;
+        var actPosts = 0;
+        var oPosts = 0;
+
+        final api = _FakeSubtitleStatsApi(
+          itemHandler: (id) async => {
+            'id': id,
+            'code': 'BASE-$id',
+            'name': '基线新鲜度片',
+            'medium': 'video',
+            'duration': 3600,
+            'play_count': serverPlays,
+            'play_seconds': serverSecs,
+            'seek_count': serverSeeks,
+            'o_count': serverO,
+          },
+          playHandler: (_) async {
+            playPosts++;
+            throw const PeachFailure(
+              offlineMessage,
+              offline: true,
+              uncertain: true,
+            );
+          },
+          activityHandler: (_) async {
+            actPosts++;
+            throw const PeachFailure(
+              offlineMessage,
+              offline: true,
+              uncertain: true,
+            );
+          },
+          feedbackHandler: (_) async {
+            oPosts++;
+            throw const PeachFailure(
+              offlineMessage,
+              offline: true,
+              uncertain: true,
+            );
+          },
+        );
+        final repo = Repository(api, db);
+        addTearDown(repo.dispose);
+        addTearDown(api.close);
+        await repo.setSyncEnabled(true);
+
+        // Prime local cache with old server counts (1, 10.0, 1, 1) via detail().
+        await repo.detail(701);
+
+        // Simulate external device incrementing server counters before our writes.
+        serverPlays = 5;
+        serverSecs = 100.0;
+        serverSeeks = 8;
+        serverO = 4;
+
+        // Trigger writes that drop with uncertain WITHOUT committing on server.
+        await repo.recordPlay(701, 0, '基线新鲜度片');
+        await repo.savePosition(
+          701,
+          300000,
+          3600000,
+          false,
+          syncRemote: true,
+          deltaMs: 20000,
+          seeks: 2,
+        );
+        await repo.recordClimax(701, delta: 1);
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+
+        expect(playPosts, 1);
+        expect(actPosts, 1);
+        expect(oPosts, 1);
+
+        // Sync reconciliation against unchanged (5, 100.0, 8, 4) MUST NOT falsely
+        // confirm any of the 3 dropped writes (because pre-send baseline was fresh!).
+        final report = await repo.syncWithPeach();
+        expect(report.failedWrites, greaterThanOrEqualTo(3));
+        expect(await repo.pendingSyncCount(), 3);
+        expect(playPosts, 1);
+        expect(actPosts, 1);
+        expect(oPosts, 1);
+      },
+    );
+
+    test(
+      '6) 旧已完成活动挂起时重播不发 0 秒（含 Phase 5），且校验 /api/player/memory 响应并安全收敛服务端更新检查点无重试死循环',
+      () async {
+        final db = PeachDatabase(NativeDatabase.memory());
+        addTearDown(db.close);
+
+        final putPayloads = <({double seconds, int updatedAt})>[];
+        var memoryMode = 'echo'; // 'echo', 'empty', 'newer'
+        var authoritativeNewerTs = 0;
+
+        final api = _FakeSubtitleStatsApi(
+          itemHandler: (id) async => {
+            'id': id,
+            'code': 'REPLAY-$id',
+            'name': '重播检查点片',
+            'medium': 'video',
+            'duration': 3600,
+            'play_count': 1,
+            'play_seconds': 0.0,
+            'seek_count': 0,
+            'o_count': 0,
+          },
+          activityHandler: (_) async {
+            throw const PeachFailure(
+              offlineMessage,
+              offline: true,
+              uncertain: true,
+            );
+          },
+          putMemoryHandler: (body, params) async {
+            final pos = object(body['position']);
+            final secs = (pos['seconds'] as num).toDouble();
+            final ts = (pos['updated_at'] as num).toInt();
+            putPayloads.add((seconds: secs, updatedAt: ts));
+            if (memoryMode == 'empty') {
+              return <String, dynamic>{};
+            }
+            if (memoryMode == 'newer') {
+              if (authoritativeNewerTs <= ts) {
+                authoritativeNewerTs = ts + 50000;
+              }
+              return {
+                'position': {
+                  'seconds': 1500.0,
+                  'updated_at': authoritativeNewerTs,
+                },
+                'selected': null,
+                'tracks': <Object>[],
+              };
+            }
+            return {
+              'position': {'seconds': secs, 'updated_at': ts},
+              'selected': null,
+              'tracks': <Object>[],
+            };
+          },
+        );
+        final repo = Repository(api, db);
+        addTearDown(repo.dispose);
+        addTearDown(api.close);
+        await repo.setSyncEnabled(true);
+
+        // 1) Finish video -> activity becomes uncertain (pending finished=true, ended=true in outbox).
+        await repo.savePosition(
+          801,
+          3550000,
+          3600000,
+          true,
+          ended: true,
+          syncRemote: true,
+          deltaMs: 30000,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+        expect(putPayloads.last.seconds, 0.0);
+
+        // 2) Replay the finished video to 600s (finished: false) -> MUST send 600.0, NOT 0.0!
+        await repo.savePosition(
+          801,
+          600000,
+          3600000,
+          false,
+          ended: false,
+          syncRemote: true,
+          deltaMs: 0,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+        expect(putPayloads.last.seconds, closeTo(600.0, 0.01));
+
+        // 3) Unexpected {} from PUT /api/player/memory must NOT mark checkpoint pushed.
+        memoryMode = 'empty';
+        await repo.savePosition(
+          801,
+          720000,
+          3600000,
+          false,
+          ended: false,
+          syncRemote: true,
+          deltaMs: 0,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+        final countAfterEmpty = putPayloads.length;
+        expect(putPayloads.last.seconds, closeTo(720.0, 0.01));
+
+        // Next sync retries 720.0 (proving {} did NOT mark it sent) and now server
+        // ignores our PUT with HTTP 200 returning its authoritative newer checkpoint (1500.0).
+        memoryMode = 'newer';
+        await repo.syncWithPeach();
+        expect(putPayloads.length, countAfterEmpty + 1);
+        expect(putPayloads.last.seconds, closeTo(720.0, 0.01));
+        final localAfterReconcile = await repo.localProgress(801);
+        expect(localAfterReconcile?.positionMs, 1500000);
+        expect(localAfterReconcile?.updatedAt, authoritativeNewerTs);
+
+        // Another sync MUST NOT loop-retry PUT /api/player/memory!
+        final countAfterReconcile = putPayloads.length;
+        await repo.syncWithPeach();
+        expect(putPayloads.length, countAfterReconcile);
+      },
+    );
+
+    test(
+      '7) 旧版无基线 o 队列项绝不反推基线或重发旧步骤，保留旧标记且允许后续新高潮操作安全同步',
+      () async {
+        final db = PeachDatabase(NativeDatabase.memory());
+        addTearDown(db.close);
+
+        var serverO = 5;
+        final feedbackKinds = <String>[];
+        final api = _FakeSubtitleStatsApi(
+          itemHandler: (id) async => {
+            'id': id,
+            'code': 'LEG-$id',
+            'name': '旧队列高潮片',
+            'medium': 'video',
+            'duration': 3600,
+            'play_count': 1,
+            'play_seconds': 0.0,
+            'seek_count': 0,
+            'o_count': serverO,
+          },
+          feedbackHandler: (body) async {
+            final kind = string(body['kind']);
+            feedbackKinds.add(kind);
+            if (kind == 'o') serverO += 1;
+            if (kind == 'o-undo' && serverO > 0) serverO -= 1;
+            return {'ok': true, 'o_count': serverO};
+          },
+        );
+        final repo = Repository(api, db);
+        addTearDown(repo.dispose);
+        addTearDown(api.close);
+        await repo.setSyncEnabled(true);
+
+        // Seed legacy o outbox payload WITHOUT ambiguous_base_o!
+        await db.customStatement(
+          'INSERT OR REPLACE INTO sync_outbox VALUES (?,?,?,?)',
+          [
+            'o',
+            '901',
+            jsonEncode({'delta': 0, 'ambiguous_step': 1}),
+            db.now,
+          ],
+        );
+
+        // First sync: must NOT infer baseline or resend legacy ambiguous_step!
+        final r1 = await repo.syncWithPeach();
+        expect(feedbackKinds, isEmpty);
+        expect(serverO, 5);
+        expect(r1.failedWrites, greaterThanOrEqualTo(1));
+        final row1 = await db
+            .customSelect(
+              "SELECT payload FROM sync_outbox WHERE domain='o' AND entity_key='901'",
+            )
+            .getSingle();
+        final p1 = object(jsonDecode(row1.read<String>('payload')));
+        expect(p1['legacy_ambiguous_step'], 1);
+        expect(p1['ambiguous_step'], isNull);
+
+        // Newer user o action (+1) MUST proceed safely without resending legacy step!
+        await repo.recordClimax(901, delta: 1);
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+        expect(feedbackKinds, ['o']);
+        expect(serverO, 6);
+
+        // Legacy marker remains preserved and another sync sends 0 extra POSTs.
+        await repo.syncWithPeach();
+        expect(feedbackKinds, ['o']);
+        expect(serverO, 6);
+        final row2 = await db
+            .customSelect(
+              "SELECT payload FROM sync_outbox WHERE domain='o' AND entity_key='901'",
+            )
+            .getSingle();
+        final p2 = object(jsonDecode(row2.read<String>('payload')));
+        expect(p2['legacy_ambiguous_step'], 1);
+        expect(p2['delta'], 0);
+      },
+    );
+
+    test(
+      '8) 文件型 SQLite 关闭重开后，在途崩溃暂存的 play/activity/o 状态持久存在并安全对账',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp(
+          'peachcine_persist_test_',
+        );
+        final dbFile = File('${tempDir.path}/peach_test.sqlite');
+        addTearDown(() async {
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+
+        var serverPlays = 1;
+        var serverSecs = 50.0;
+        var serverSeeks = 2;
+        var serverO = 1;
+        var playPosts = 0;
+        var actPosts = 0;
+        var oPosts = 0;
+        final playStarted = Completer<void>();
+        final actStarted = Completer<void>();
+        final oStarted = Completer<void>();
+
+        // Phase A: open file-backed DB, send 3 additive writes, simulate crash while in-flight.
+        final db1 = PeachDatabase(NativeDatabase(dbFile));
+        final api1 = _FakeSubtitleStatsApi(
+          itemHandler: (id) async => {
+            'id': id,
+            'code': 'FILE-$id',
+            'name': '落盘重开片',
+            'medium': 'video',
+            'duration': 3600,
+            'play_count': serverPlays,
+            'play_seconds': serverSecs,
+            'seek_count': serverSeeks,
+            'o_count': serverO,
+          },
+          playHandler: (_) async {
+            playPosts++;
+            serverPlays += 1;
+            if (!playStarted.isCompleted) playStarted.complete();
+            return Completer<Json>().future;
+          },
+          activityHandler: (body) async {
+            actPosts++;
+            serverSecs += (body['delta'] as num).toDouble();
+            serverSeeks += (body['seeks'] as num).toInt();
+            if (!actStarted.isCompleted) actStarted.complete();
+            return Completer<Json>().future;
+          },
+          feedbackHandler: (body) async {
+            oPosts++;
+            if (body['kind'] == 'o') serverO += 1;
+            if (!oStarted.isCompleted) oStarted.complete();
+            return Completer<Json>().future;
+          },
+        );
+        final repo1 = Repository(api1, db1);
+        await repo1.setSyncEnabled(true);
+        await repo1.recordPlay(951, 0, '落盘重开片');
+        await repo1.savePosition(
+          951,
+          180000,
+          3600000,
+          false,
+          syncRemote: true,
+          deltaMs: 25000,
+          seeks: 1,
+        );
+        await repo1.recordClimax(951, delta: 1);
+        await Future.wait([
+          playStarted.future,
+          actStarted.future,
+          oStarted.future,
+        ]);
+        repo1.dispose();
+        api1.close();
+        await db1.close();
+
+        // Phase B: reopen the exact same SQLite file on disk with a brand-new DB & Repository.
+        final db2 = PeachDatabase(NativeDatabase(dbFile));
+        final api2 = _FakeSubtitleStatsApi(
+          itemHandler: (id) async => {
+            'id': id,
+            'code': 'FILE-$id',
+            'name': '落盘重开片',
+            'medium': 'video',
+            'duration': 3600,
+            'play_count': serverPlays,
+            'play_seconds': serverSecs,
+            'seek_count': serverSeeks,
+            'o_count': serverO,
+          },
+          playHandler: (_) async {
+            playPosts++;
+            serverPlays += 1;
+            return {'ok': true};
+          },
+          activityHandler: (_) async {
+            actPosts++;
+            return {'ok': true};
+          },
+          feedbackHandler: (_) async {
+            oPosts++;
+            return {'ok': true, 'o_count': serverO};
+          },
+        );
+        final repo2 = Repository(api2, db2);
+        addTearDown(() async {
+          repo2.dispose();
+          api2.close();
+          await db2.close();
+        });
+
+        expect(await repo2.isSyncEnabled(), isTrue);
+        expect(await repo2.pendingSyncCount(), 3);
+        final report = await repo2.syncWithPeach();
+        expect(report.failedWrites, 0);
+        expect(playPosts, 1);
+        expect(actPosts, 1);
+        expect(oPosts, 1);
+        expect(serverPlays, 2);
+        expect(serverSecs, closeTo(75.0, 0.01));
+        expect(serverSeeks, 3);
+        expect(serverO, 2);
+        expect(await repo2.pendingSyncCount(), 0);
+      },
+    );
+
+    test(
+      '9) 重播队列清空后仅本机保存进度（syncRemote:false 且无增量）不被粘性已看标记覆盖为 0，且 v7→v8 迁移保留完成态',
+      () async {
+        // Verify v7 -> v8 migration adds checkpoint_finished backfilled from finished.
+        final db = PeachDatabase(
+          NativeDatabase.memory(
+            setup: (raw) {
+              for (final sql in [
+                ...PeachDatabase.baseSchema,
+                ...PeachDatabase.secondSchema,
+                PeachDatabase.images,
+                ...PeachDatabase.fourthSchema,
+                ...PeachDatabase.fifthSchema,
+                ...PeachDatabase.sixthSchema,
+                ...PeachDatabase.seventhSchema,
+              ]) {
+                raw.execute(sql);
+              }
+              raw.execute(
+                'INSERT INTO playback_progress VALUES (809, 0, 3600000, 1, 500)',
+              );
+              raw.execute(
+                'INSERT INTO playback_progress VALUES (810, 3550000, 3600000, 1, 500)',
+              );
+              raw.execute(
+                'INSERT INTO playback_progress VALUES (811, 120000, 3600000, 0, 500)',
+              );
+              raw.execute('PRAGMA user_version = 7');
+            },
+          ),
+        );
+        addTearDown(db.close);
+
+        final putPayloads = <({int id, double seconds, int updatedAt})>[];
+        final remotePullTs = db.now + 50000;
+        final api = _FakeSubtitleStatsApi(
+          putMemoryHandler: (body, params) async {
+            final video = string(params['video']);
+            final id = int.parse(video.split(':').last);
+            final pos = object(body['position']);
+            final secs = (pos['seconds'] as num).toDouble();
+            final ts = integer(pos['updated_at']) ?? 0;
+            putPayloads.add((id: id, seconds: secs, updatedAt: ts));
+            return {
+              'position': {'seconds': secs, 'updated_at': ts},
+              'selected': null,
+              'tracks': <Object>[],
+            };
+          },
+          recentHandler: () async => {
+            'items': [
+              {
+                'kind': 'item',
+                'id': 813,
+                'name': '远端新拉取续播片',
+                'duration': 3600,
+                'position': {'seconds': 300.0, 'updated_at': remotePullTs},
+              },
+            ],
+          },
+          activityHandler: (_) async => {'ok': true},
+        );
+        final repo = Repository(api, db);
+        addTearDown(repo.dispose);
+        addTearDown(api.close);
+
+        // Migrated rows preserve sticky watched state, mark unambiguous zero
+        // checkpoints completed, and conservatively keep nonzero positions.
+        final migZeroDone = await repo.localProgress(809);
+        final migNonZeroDone = await repo.localProgress(810);
+        final migActive = await repo.localProgress(811);
+        expect(migZeroDone?.finished, isTrue);
+        expect(migZeroDone?.checkpointFinished, isTrue);
+        expect(migNonZeroDone?.finished, isTrue);
+        expect(migNonZeroDone?.checkpointFinished, isFalse);
+        expect(migActive?.finished, isFalse);
+        expect(migActive?.checkpointFinished, isFalse);
+
+        await repo.setSyncEnabled(true);
+
+        // 1) Finish video 812, then replay to 600s and drain the outbox completely.
+        await repo.savePosition(
+          812,
+          3550000,
+          3600000,
+          true,
+          ended: true,
+          syncRemote: true,
+        );
+        await repo.savePosition(
+          812,
+          600000,
+          3600000,
+          false,
+          ended: false,
+          syncRemote: true,
+        );
+        final drainReport = await repo.syncWithPeach();
+        expect(drainReport.failedWrites, 0);
+        expect(await repo.pendingSyncCount(), 0);
+        expect(await repo.isWatched(812), isTrue);
+        expect(
+          putPayloads.where((p) => p.id == 812).last.seconds,
+          closeTo(600.0, 0.01),
+        );
+
+        // 2) Outbox is now drained. Save a later replay position (900s) with
+        // syncRemote: false and no activity -> no outbox row is created,
+        // playback_progress keeps sticky finished=1, checkpoint_finished=0.
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+        await repo.savePosition(
+          812,
+          900000,
+          3600000,
+          false,
+          ended: false,
+          syncRemote: false,
+          deltaMs: 0,
+          seeks: 0,
+        );
+        expect(await repo.pendingSyncCount(), 0);
+        final local812 = await repo.localProgress(812);
+        expect(local812?.positionMs, 900000);
+        expect(local812?.finished, isTrue);
+        expect(local812?.checkpointFinished, isFalse);
+
+        // 3) Phase 5 fallback MUST send 900.0 (NOT 0.0!) and preserve watched=true.
+        // Newly pulled remote checkpoint 813 must have checkpointFinished == false.
+        final phase5Report = await repo.syncWithPeach();
+        expect(phase5Report.failedWrites, 0);
+        final last812 = putPayloads.where((p) => p.id == 812).last;
+        expect(last812.seconds, closeTo(900.0, 0.01));
+        expect(await repo.isWatched(812), isTrue);
+        final pulled813 = await repo.localProgress(813);
+        expect(pulled813?.positionMs, 300000);
+        expect(pulled813?.finished, isFalse);
+        expect(pulled813?.checkpointFinished, isFalse);
+      },
+    );
+
+    test(
+      '10) 撤销对旧版 ambiguous_position_updated_at 的信任：重放一次幂等 PUT 校验后不再重复发送',
+      () async {
+        final db = PeachDatabase(NativeDatabase.memory());
+        addTearDown(db.close);
+
+        final putPayloads = <({double seconds, int updatedAt})>[];
+        final api = _FakeSubtitleStatsApi(
+          itemHandler: (id) async => {
+            'id': id,
+            'code': 'LEG-POS-$id',
+            'name': '旧版位置队列片',
+            'medium': 'video',
+            'duration': 3600,
+            'play_count': 1,
+            'play_seconds': 0.0,
+            'seek_count': 0,
+            'o_count': 0,
+          },
+          putMemoryHandler: (body, _) async {
+            final pos = object(body['position']);
+            final secs = (pos['seconds'] as num).toDouble();
+            final ts = integer(pos['updated_at']) ?? 0;
+            putPayloads.add((seconds: secs, updatedAt: ts));
+            return {
+              'position': {'seconds': secs, 'updated_at': ts},
+              'selected': null,
+              'tracks': <Object>[],
+            };
+          },
+          activityHandler: (_) async => {'ok': true},
+        );
+        final repo = Repository(api, db);
+        addTearDown(repo.dispose);
+        addTearDown(api.close);
+        await repo.setSyncEnabled(true);
+
+        final ts = db.now;
+        // Seed legacy progress outbox row with pre-validation `ambiguous_position_updated_at`
+        // and NO `position_pushed_at`, plus an unconfirmed ambiguous activity chunk.
+        await db.customStatement(
+          'INSERT OR REPLACE INTO playback_progress (asset_id, position_ms, duration_ms, finished, checkpoint_finished, updated_at) VALUES (?,?,?,?,?,?)',
+          [920, 420000, 3600000, 0, 0, ts],
+        );
+        await db.customStatement(
+          'INSERT OR REPLACE INTO sync_outbox VALUES (?,?,?,?)',
+          [
+            'progress',
+            '920',
+            jsonEncode({
+              'position_ms': 420000,
+              'duration_ms': 3600000,
+              'finished': false,
+              'ended': false,
+              'delta_ms': 0,
+              'seeks': 0,
+              'ambiguous_delta_ms': 15000,
+              'ambiguous_base_secs': 0.0,
+              'ambiguous_position_updated_at': ts,
+            }),
+            ts,
+          ],
+        );
+
+        // First sync: MUST NOT trust legacy ambiguous_position_updated_at;
+        // replays safe idempotent PUT once to verify, then strips legacy key
+        // and persists verified position_pushed_at.
+        await repo.syncWithPeach();
+        expect(putPayloads.length, 1);
+        expect(putPayloads.single.seconds, closeTo(420.0, 0.01));
+        expect(putPayloads.single.updatedAt, ts);
+
+        final row = await db
+            .customSelect(
+              "SELECT payload FROM sync_outbox WHERE domain='progress' AND entity_key='920'",
+            )
+            .getSingle();
+        final payload = object(jsonDecode(row.read<String>('payload')));
+        expect(payload['ambiguous_position_updated_at'], isNull);
+        expect(payload['position_pushed_at'], ts);
+
+        // Second sync: position_pushed_at is now verified -> 0 additional PUTs!
+        await repo.syncWithPeach();
+        expect(putPayloads.length, 1);
+      },
+    );
+
+    test(
+      '11) 文件型 v7→v8 升级：保守保留旧版非零重播断点（含/不含旧版 outbox 与未校验标记），同时保留显式 v8 完成态与旧版零位置完成断点',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp(
+          'peachcine_v7_v8_upgrade_',
+        );
+        final dbFile = File('${tempDir.path}/peach_v7_upgrade.sqlite');
+        addTearDown(() async {
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+
+        final legacyTs = DateTime.now().millisecondsSinceEpoch - 60000;
+        final db = PeachDatabase(
+          NativeDatabase(
+            dbFile,
+            setup: (raw) {
+              final ver =
+                  raw.select('PRAGMA user_version').first.columnAt(0) as int;
+              if (ver != 0) return;
+              for (final sql in [
+                ...PeachDatabase.baseSchema,
+                ...PeachDatabase.secondSchema,
+                PeachDatabase.images,
+                ...PeachDatabase.fourthSchema,
+                ...PeachDatabase.fifthSchema,
+                ...PeachDatabase.sixthSchema,
+                ...PeachDatabase.seventhSchema,
+              ]) {
+                raw.execute(sql);
+              }
+              // 930: v7 watched replay at 600s, NO progress outbox.
+              raw.execute(
+                'INSERT INTO playback_progress VALUES (930, 600000, 3600000, 1, ?)',
+                [legacyTs],
+              );
+              // 931: v7 watched replay at 600s, WITH v7 progress outbox
+              // (sticky finished=true, sticky ended=true, legacy unverified marker).
+              raw.execute(
+                'INSERT INTO playback_progress VALUES (931, 600000, 3600000, 1, ?)',
+                [legacyTs],
+              );
+              raw.execute(
+                'INSERT INTO sync_outbox VALUES (?, ?, ?, ?)',
+                [
+                  'progress',
+                  '931',
+                  jsonEncode({
+                    'position_ms': 600000,
+                    'duration_ms': 3600000,
+                    'finished': true,
+                    'ended': true,
+                    'delta_ms': 0,
+                    'seeks': 0,
+                    'ambiguous_position_updated_at': legacyTs,
+                  }),
+                  legacyTs,
+                ],
+              );
+              // 932: v7 unambiguous zero-position completed row, NO outbox.
+              raw.execute(
+                'INSERT INTO playback_progress VALUES (932, 0, 3600000, 1, ?)',
+                [legacyTs],
+              );
+              // 933: v7 unambiguous zero-position completed row, WITH v7 outbox.
+              raw.execute(
+                'INSERT INTO playback_progress VALUES (933, 0, 3600000, 1, ?)',
+                [legacyTs],
+              );
+              raw.execute(
+                'INSERT INTO sync_outbox VALUES (?, ?, ?, ?)',
+                [
+                  'progress',
+                  '933',
+                  jsonEncode({
+                    'position_ms': 0,
+                    'duration_ms': 3600000,
+                    'finished': true,
+                    'ended': true,
+                    'delta_ms': 0,
+                    'seeks': 0,
+                  }),
+                  legacyTs,
+                ],
+              );
+              raw.execute('PRAGMA user_version = 7');
+            },
+          ),
+        );
+        addTearDown(db.close);
+
+        final putPayloads = <({int id, double seconds, int updatedAt})>[];
+        final api = _FakeSubtitleStatsApi(
+          putMemoryHandler: (body, params) async {
+            final video = string(params['video']);
+            final id = int.parse(video.split(':').last);
+            final pos = object(body['position']);
+            final secs = (pos['seconds'] as num).toDouble();
+            final ts = integer(pos['updated_at']) ?? 0;
+            putPayloads.add((id: id, seconds: secs, updatedAt: ts));
+            return {
+              'position': {'seconds': secs, 'updated_at': ts},
+              'selected': null,
+              'tracks': <Object>[],
+            };
+          },
+          activityHandler: (_) async => {'ok': true},
+        );
+        final repo = Repository(api, db);
+        addTearDown(repo.dispose);
+        addTearDown(api.close);
+
+        // 1) Pre-sync migrated state on file-backed DB.
+        final p930 = await repo.localProgress(930);
+        final p931 = await repo.localProgress(931);
+        final p932 = await repo.localProgress(932);
+        final p933 = await repo.localProgress(933);
+        expect(p930?.positionMs, 600000);
+        expect(p930?.finished, isTrue);
+        expect(p930?.checkpointFinished, isFalse);
+        expect(p931?.positionMs, 600000);
+        expect(p931?.finished, isTrue);
+        expect(p931?.checkpointFinished, isFalse);
+        expect(p932?.positionMs, 0);
+        expect(p932?.finished, isTrue);
+        expect(p932?.checkpointFinished, isTrue);
+        expect(p933?.positionMs, 0);
+        expect(p933?.finished, isTrue);
+        expect(p933?.checkpointFinished, isTrue);
+
+        // 2) First sync after v7->v8 upgrade.
+        await repo.setSyncEnabled(true);
+        final report = await repo.syncWithPeach();
+        expect(report.failedWrites, 0);
+
+        // 930 (no outbox) and 931 (v7 outbox + legacy unverified marker):
+        // both send 600.0, retain 600000 locally, and remain watched.
+        final puts930 = putPayloads.where((p) => p.id == 930).toList();
+        final puts931 = putPayloads.where((p) => p.id == 931).toList();
+        expect(puts930, hasLength(1));
+        expect(puts930.single.seconds, closeTo(600.0, 0.01));
+        expect(puts931, hasLength(1));
+        expect(puts931.single.seconds, closeTo(600.0, 0.01));
+        expect((await repo.localProgress(930))?.positionMs, 600000);
+        expect((await repo.localProgress(931))?.positionMs, 600000);
+        expect(await repo.isWatched(930), isTrue);
+        expect(await repo.isWatched(931), isTrue);
+
+        // 932 & 933 (legacy unambiguous zero checkpoints): both send 0.0 and stay watched.
+        final puts932 = putPayloads.where((p) => p.id == 932).toList();
+        final puts933 = putPayloads.where((p) => p.id == 933).toList();
+        expect(puts932, hasLength(1));
+        expect(puts932.single.seconds, closeTo(0.0, 0.01));
+        expect(puts933, hasLength(1));
+        expect(puts933.single.seconds, closeTo(0.0, 0.01));
+        expect(await repo.isWatched(932), isTrue);
+        expect(await repo.isWatched(933), isTrue);
+
+        // 3) Explicit v8 completion (with and without outbox) still sends 0.0.
+        await repo.savePosition(
+          934,
+          3550000,
+          3600000,
+          true,
+          ended: true,
+          syncRemote: true,
+        );
+        await repo.savePosition(
+          935,
+          3550000,
+          3600000,
+          true,
+          ended: true,
+          syncRemote: false,
+        );
+        expect((await repo.localProgress(934))?.checkpointFinished, isTrue);
+        expect((await repo.localProgress(935))?.checkpointFinished, isTrue);
+
+        final v8Report = await repo.syncWithPeach();
+        expect(v8Report.failedWrites, 0);
+        expect(
+          putPayloads.where((p) => p.id == 934).last.seconds,
+          closeTo(0.0, 0.01),
+        );
+        expect(
+          putPayloads.where((p) => p.id == 935).last.seconds,
+          closeTo(0.0, 0.01),
+        );
+        expect(await repo.isWatched(934), isTrue);
+        expect(await repo.isWatched(935), isTrue);
       },
     );
   });
