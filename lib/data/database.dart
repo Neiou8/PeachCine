@@ -16,7 +16,7 @@ class PeachDatabase extends GeneratedDatabase {
       );
 
   @override
-  int get schemaVersion => 8;
+  int get schemaVersion => 9;
   @override
   Iterable<TableInfo<Table, Object?>> get allTables => const [];
   @override
@@ -101,6 +101,19 @@ class PeachDatabase extends GeneratedDatabase {
     'ALTER TABLE playback_progress ADD COLUMN checkpoint_finished INTEGER NOT NULL DEFAULT 0',
     'UPDATE playback_progress SET checkpoint_finished = CASE WHEN finished = 1 AND position_ms <= 0 THEN 1 ELSE 0 END',
   ];
+  static const ninthSchema = [
+    '''
+    CREATE TABLE IF NOT EXISTS asset_feedback (
+      server_key TEXT NOT NULL,
+      asset_id INTEGER NOT NULL,
+      liked INTEGER NOT NULL DEFAULT 0,
+      disliked INTEGER NOT NULL DEFAULT 0,
+      rating INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (server_key, asset_id)
+    )
+    ''',
+  ];
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -117,6 +130,7 @@ class PeachDatabase extends GeneratedDatabase {
         ...sixthSchema,
         ...seventhSchema,
         ...eighthSchema,
+        ...ninthSchema,
       ]) {
         await customStatement(sql);
       }
@@ -150,6 +164,11 @@ class PeachDatabase extends GeneratedDatabase {
       }
       if (from < 8 && to >= 8) {
         for (final sql in eighthSchema) {
+          await customStatement(sql);
+        }
+      }
+      if (from < 9 && to >= 9) {
+        for (final sql in ninthSchema) {
           await customStatement(sql);
         }
       }

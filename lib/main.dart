@@ -89,14 +89,15 @@ final _router = Provider<GoRouter>((ref) {
             ],
           ),
           StatefulShellBranch(
+            initialLocation: '/releases',
             routes: [
-              GoRoute(
-                path: '/follow',
-                builder: (_, _) => const UpdatesPage(follow: true),
-              ),
               GoRoute(
                 path: '/releases',
                 builder: (_, _) => const UpdatesPage(follow: false),
+              ),
+              GoRoute(
+                path: '/follow',
+                builder: (_, _) => const UpdatesPage(follow: true),
               ),
             ],
           ),
@@ -143,19 +144,35 @@ final _router = Provider<GoRouter>((ref) {
         builder: (_, state) => _SavedPage(state.pathParameters['kind']!),
       ),
       GoRoute(
+        path: '/work/:code',
+        builder: (_, state) {
+          final args = state.uri.queryParameters;
+          return JavWorkDetailPage(
+            code: state.pathParameters['code']!,
+            fallbackTitle: args['title'],
+            fallbackCover: args['cover'],
+            fallbackDate: args['date'],
+            fallbackStudio: args['studio'],
+            fallbackPerformers: args['performers'],
+          );
+        },
+      ),
+      GoRoute(
         path: '/play',
         pageBuilder: (context, state) {
           final args = state.uri.queryParameters;
+          final preview = args['preview'];
           return NoTransitionPage<void>(
             key: state.pageKey,
             child: PlayerPage(
-              id: int.parse(args['id']!),
+              id: int.tryParse(args['id'] ?? '') ?? 0,
               assetId: int.tryParse(args['asset'] ?? ''),
               title: args['title'] ?? '',
               follow: args['follow'] == '1',
               media: int.tryParse(args['media'] ?? ''),
               initial: int.tryParse(args['position'] ?? '') ?? 0,
               initialFullscreen: args['fullscreen'] == '1',
+              previewPath: preview,
             ),
           );
         },
@@ -895,7 +912,22 @@ class _SavedPageState extends ConsumerState<_SavedPage> {
                                   PeachTheme.radiusMd,
                                 ),
                                 onTap: isWant
-                                    ? null
+                                    ? (workKey.isEmpty
+                                          ? null
+                                          : () async {
+                                              await context.push(
+                                                route(
+                                                  '/work/${Uri.encodeComponent(workKey)}',
+                                                  {
+                                                    if (title.isNotEmpty)
+                                                      'title': title,
+                                                  },
+                                                ),
+                                              );
+                                              if (context.mounted) {
+                                                await refresh();
+                                              }
+                                            })
                                     : () async {
                                         await context.push('/item/$workKey');
                                         if (context.mounted) await refresh();

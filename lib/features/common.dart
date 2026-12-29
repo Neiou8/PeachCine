@@ -1017,7 +1017,9 @@ class SavedButton extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final repository = ref.watch(repoProvider);
     final t = context.peach;
+    final normalizedKey = kind == 'want' ? normalizeWorkCode(id) : id;
     return LoadPane<bool>(
+      key: ValueKey('saved-$kind-$normalizedKey'),
       loading: OutlinedButton.icon(
         onPressed: null,
         icon: const SizedBox(

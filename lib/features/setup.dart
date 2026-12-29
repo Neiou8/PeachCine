@@ -1,9 +1,13 @@
+import 'dart:io';
+
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:local_auth/local_auth.dart';
 
+import '../core/app_updater.dart';
 import '../core/server.dart';
 import '../data/models.dart';
 import '../data/repository.dart';
@@ -12,6 +16,12 @@ import '../theme/peach_theme.dart';
 import 'common.dart';
 
 const systemChannel = MethodChannel('app.peachcine.android/system');
+
+final appUpdaterProvider = Provider<AppUpdater>((ref) {
+  final updater = AppUpdater();
+  ref.onDispose(updater.close);
+  return updater;
+});
 
 class SetupPage extends ConsumerStatefulWidget {
   const SetupPage({this.first = false, super.key});
@@ -236,8 +246,6 @@ class SettingsPage extends ConsumerStatefulWidget {
 }
 
 class _SettingsPageState extends ConsumerState<SettingsPage> {
-  static const _appVersion = '0.8.0';
-  static const _buildNumber = '11';
   static const _repoUrl = 'https://github.com/Neiou8/PeachCine';
   static const _issuesUrl = 'https://github.com/Neiou8/PeachCine/issues';
   static const _settingKeys = [
@@ -251,6 +259,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     'last_sync_at',
   ];
 
+  String? _appVersion;
+  String? _buildNumber;
+  bool _loadingAppVersion = true;
   bool syncing = false;
   final Set<String> _busyKeys = {};
   Map<String, String?>? _settings;
@@ -262,12 +273,90 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   bool _loadingServerVersion = false;
   Object? _serverVersionError;
   int _serverVersionGen = 0;
+  AppUpdateCheckResult? _appUpdateResult;
+  bool _checkingAppUpdate = false;
+  String? _appUpdateError;
+  int _appUpdateGen = 0;
 
   @override
   void initState() {
     super.initState();
+    _loadAppVersion();
     _reload(showSpinner: true);
     _loadServerVersion();
+  }
+
+  Future<void> _loadAppVersion() async {
+    try {
+      final info = await systemChannel.invokeMapMethod<String, dynamic>(
+        'getAppVersion',
+      );
+      if (!mounted) return;
+      final v = '${info?['version'] ?? ''}'.trim();
+      final b = '${info?['build'] ?? ''}'.trim();
+      setState(() {
+        _loadingAppVersion = false;
+        if (v.isNotEmpty) {
+          _appVersion = v;
+          if (b.isNotEmpty) _buildNumber = b;
+        }
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _loadingAppVersion = false);
+    }
+  }
+
+  Future<void> _checkAppUpdate() async {
+    final currentVersion = _appVersion;
+    if (_checkingAppUpdate || _loadingAppVersion || currentVersion == null) {
+      return;
+    }
+    final gen = ++_appUpdateGen;
+    setState(() {
+      _checkingAppUpdate = true;
+      _appUpdateError = null;
+    });
+    try {
+      final result = await ref
+          .read(appUpdaterProvider)
+          .checkLatest(currentVersion);
+      if (!mounted || gen != _appUpdateGen) return;
+      setState(() {
+        _appUpdateResult = result;
+        _checkingAppUpdate = false;
+      });
+      if (result.hasUpdate && result.release != null) {
+        await _showUpdateSheet(result.release!);
+      } else {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('当前已是最新版本（v$currentVersion）')));
+      }
+    } catch (error) {
+      if (!mounted || gen != _appUpdateGen) return;
+      final msg = error is AppUpdateException ? error.message : '检查更新失败，请稍后重试';
+      setState(() {
+        _appUpdateError = msg;
+        _checkingAppUpdate = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+    }
+  }
+
+  Future<void> _showUpdateSheet(AppReleaseInfo release) async {
+    final currentVersion = _appVersion;
+    if (!mounted || currentVersion == null) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => _AppUpdateSheet(
+        currentVersion: currentVersion,
+        release: release,
+        updater: ref.read(appUpdaterProvider),
+        onOpenBrowser: () => _openExternalUrl(release.htmlUrl),
+      ),
+    );
   }
 
   Future<void> _loadServerVersion() async {
@@ -812,24 +901,70 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   ListTile(
                     leading: const PeachBrandMark(size: 40, elevated: false),
                     title: const Text('PeachCine'),
-                    subtitle: const Text(
-                      '版本 $_appVersion ($_buildNumber) · app.peachcine.android',
+                    subtitle: Text(
+                      _loadingAppVersion
+                          ? '正在读取应用版本… · app.peachcine.android'
+                          : _appVersion == null
+                          ? '版本未知 · app.peachcine.android'
+                          : '版本 $_appVersion${_buildNumber != null ? ' ($_buildNumber)' : ''} · app.peachcine.android',
                     ),
-                    trailing: const PeachMetaChip(
-                      'v$_appVersion',
-                      highlighted: true,
+                    trailing: _appVersion != null
+                        ? PeachMetaChip('v$_appVersion', highlighted: true)
+                        : null,
+                    onTap: _appVersion == null
+                        ? null
+                        : () async {
+                            await Clipboard.setData(
+                              ClipboardData(
+                                text:
+                                    'PeachCine $_appVersion${_buildNumber != null ? ' ($_buildNumber)' : ''}',
+                              ),
+                            );
+                            if (!context.mounted) return;
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(content: Text('已复制版本信息')),
+                            );
+                          },
+                  ),
+                  const Divider(indent: 52),
+                  ListTile(
+                    leading: const Icon(Icons.system_update_outlined),
+                    title: const Text('检查更新'),
+                    subtitle: Text(
+                      _loadingAppVersion
+                          ? '正在读取当前应用版本…'
+                          : _appVersion == null
+                          ? '无法读取当前应用版本，请前往 GitHub Releases 查看'
+                          : _checkingAppUpdate
+                          ? '正在查询 GitHub 最新 Release…'
+                          : _appUpdateError != null
+                          ? _appUpdateError!
+                          : _appUpdateResult == null
+                          ? '手动检查 GitHub 最新版本并下载更新'
+                          : _appUpdateResult!.hasUpdate &&
+                                _appUpdateResult!.release != null
+                          ? '发现新版本 ${_appUpdateResult!.release!.tagName}，点击重新检查'
+                          : '已是最新版本（v$_appVersion）',
                     ),
-                    onTap: () async {
-                      await Clipboard.setData(
-                        const ClipboardData(
-                          text: 'PeachCine $_appVersion ($_buildNumber)',
-                        ),
-                      );
-                      if (!context.mounted) return;
-                      ScaffoldMessenger.of(
-                        context,
-                      ).showSnackBar(const SnackBar(content: Text('已复制版本信息')));
-                    },
+                    trailing: _checkingAppUpdate
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : _appUpdateResult?.hasUpdate == true &&
+                              _appUpdateResult?.release != null
+                        ? PeachMetaChip(
+                            _appUpdateResult!.release!.tagName,
+                            highlighted: true,
+                          )
+                        : const Icon(Icons.chevron_right_rounded, size: 20),
+                    onTap:
+                        (_checkingAppUpdate ||
+                            _loadingAppVersion ||
+                            _appVersion == null)
+                        ? null
+                        : _checkAppUpdate,
                   ),
                   const Divider(indent: 52),
                   ListTile(
@@ -891,6 +1026,328 @@ class _SettingsGroup extends StatelessWidget {
           child: Column(children: children),
         ),
       ],
+    );
+  }
+}
+
+class _AppUpdateSheet extends StatefulWidget {
+  const _AppUpdateSheet({
+    required this.currentVersion,
+    required this.release,
+    required this.updater,
+    required this.onOpenBrowser,
+  });
+
+  final String currentVersion;
+  final AppReleaseInfo release;
+  final AppUpdater updater;
+  final VoidCallback onOpenBrowser;
+
+  @override
+  State<_AppUpdateSheet> createState() => _AppUpdateSheetState();
+}
+
+class _AppUpdateSheetState extends State<_AppUpdateSheet> {
+  CancelToken? _cancelToken;
+  bool _closing = false;
+  bool _downloading = false;
+  bool _installing = false;
+  int _received = 0;
+  int _total = 0;
+  File? _downloadedFile;
+  String? _statusMessage;
+  bool _isError = false;
+
+  void _cancelActiveDownload(String reason) {
+    final token = _cancelToken;
+    if (token != null && !token.isCancelled) {
+      token.cancel(reason);
+    }
+  }
+
+  @override
+  void dispose() {
+    _closing = true;
+    _cancelActiveDownload('sheet_disposed');
+    super.dispose();
+  }
+
+  Future<void> _downloadAndInstall() async {
+    if (_closing || _downloading || _installing) return;
+    final existing = _downloadedFile;
+    if (existing != null) {
+      final valid = await widget.updater.verifyDownloadedApk(
+        existing,
+        widget.release,
+      );
+      if (!mounted || _closing) return;
+      if (valid) {
+        await _triggerInstall(existing);
+        return;
+      }
+      setState(() => _downloadedFile = null);
+    }
+    final token = CancelToken();
+    setState(() {
+      _cancelToken = token;
+      _downloading = true;
+      _received = 0;
+      _total = widget.release.apkSizeBytes;
+      _statusMessage = null;
+      _isError = false;
+    });
+    try {
+      final file = await widget.updater.downloadApk(
+        widget.release,
+        cancelToken: token,
+        onProgress: (received, total) {
+          if (!mounted || _closing || token.isCancelled) return;
+          setState(() {
+            _received = received;
+            if (total > 0) _total = total;
+          });
+        },
+      );
+      if (!mounted || _closing) return;
+      if (token.isCancelled) {
+        setState(() {
+          _downloading = false;
+          _cancelToken = null;
+          _isError = false;
+          _statusMessage = '已取消下载';
+        });
+        return;
+      }
+      setState(() {
+        _downloading = false;
+        _cancelToken = null;
+        _downloadedFile = file;
+      });
+      await _triggerInstall(file);
+    } catch (error) {
+      if (!mounted || _closing) return;
+      setState(() {
+        _downloading = false;
+        _cancelToken = null;
+        _isError = true;
+        _statusMessage = error is AppUpdateException
+            ? error.message
+            : '下载安装包失败，请重试或改用浏览器下载';
+      });
+    }
+  }
+
+  Future<void> _triggerInstall(File file) async {
+    if (_closing || _installing) return;
+    setState(() {
+      _installing = true;
+      _statusMessage = null;
+      _isError = false;
+    });
+    try {
+      final outcome = await systemChannel.invokeMethod<String>(
+        'installApk',
+        file.path,
+      );
+      if (!mounted || _closing) return;
+      setState(() {
+        _installing = false;
+        switch (outcome) {
+          case 'started':
+            _isError = false;
+            _statusMessage = '已调起系统安装器，请按系统提示完成覆盖更新';
+          case 'permission_required':
+            _isError = false;
+            _statusMessage = '请在系统设置中允许 PeachCine 安装未知应用，授权后返回再点「立即安装」';
+          case 'permission_settings_failed':
+            _isError = true;
+            _statusMessage = '无法打开系统安装权限设置，请手动前往系统设置开启或改用浏览器下载';
+          case 'invalid_path':
+            _downloadedFile = null;
+            _isError = true;
+            _statusMessage = '安装包缓存已失效，请重新点击下载';
+          case 'no_installer':
+            _isError = true;
+            _statusMessage = '未找到受信任的系统安装程序，请改用浏览器下载安装';
+          default:
+            _isError = true;
+            _statusMessage = '无法调起系统安装器，可改用浏览器下载安装';
+        }
+      });
+    } catch (_) {
+      if (!mounted || _closing) return;
+      setState(() {
+        _installing = false;
+        _isError = true;
+        _statusMessage = '当前设备不支持应用内安装，请改用浏览器下载';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = context.peach;
+    final release = widget.release;
+    final progress = _total > 0 ? (_received / _total).clamp(0.0, 1.0) : null;
+    final hasFile = _downloadedFile != null;
+    return PopScope(
+      onPopInvokedWithResult: (_, _) {
+        _closing = true;
+        _cancelActiveDownload('sheet_popped');
+      },
+      child: SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(context).height * 0.78,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '发现新版本 ${release.tagName}',
+                        style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: '关闭',
+                      onPressed: () => Navigator.of(context).pop(),
+                      icon: const Icon(Icons.close_rounded),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    PeachMetaChip(
+                      'v${widget.currentVersion} → ${release.tagName}',
+                      highlighted: true,
+                    ),
+                    if (release.apkSizeBytes > 0)
+                      PeachMetaChip(formatByteSize(release.apkSizeBytes)),
+                    if (release.expectedSha256 != null)
+                      const PeachMetaChip(
+                        'SHA-256 校验',
+                        icon: Icons.verified_user_outlined,
+                      ),
+                  ],
+                ),
+                if (release.notes.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Flexible(
+                    child: SingleChildScrollView(
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: t.surfaceTonal,
+                          borderRadius: BorderRadius.circular(
+                            PeachTheme.radiusMd,
+                          ),
+                          border: Border.all(color: t.border),
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.all(12),
+                          child: Text(
+                            release.notes,
+                            style: Theme.of(
+                              context,
+                            ).textTheme.bodySmall?.copyWith(height: 1.5),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+                if (_downloading) ...[
+                  const SizedBox(height: 14),
+                  LinearProgressIndicator(value: progress),
+                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          _total > 0
+                              ? '正在下载 ${formatByteSize(_received)} / ${formatByteSize(_total)}（${(progress! * 100).round()}%）'
+                              : '正在下载 ${formatByteSize(_received)}…',
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: () => _cancelToken?.cancel('user_cancelled'),
+                        child: const Text('取消'),
+                      ),
+                    ],
+                  ),
+                ],
+                if (_statusMessage != null) ...[
+                  const SizedBox(height: 12),
+                  DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: _isError ? t.surfaceTonal : t.accentSoft,
+                      borderRadius: BorderRadius.circular(PeachTheme.radiusMd),
+                      border: Border.all(
+                        color: _isError
+                            ? t.border
+                            : t.accent.withValues(alpha: 0.4),
+                      ),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.all(10),
+                      child: Text(
+                        _statusMessage!,
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: _isError ? t.inkPrimary : t.accentText,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 16),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: [
+                    if (release.hasApk)
+                      FilledButton.icon(
+                        onPressed: (_downloading || _installing)
+                            ? null
+                            : _downloadAndInstall,
+                        icon: Icon(
+                          hasFile
+                              ? Icons.install_mobile_rounded
+                              : Icons.download_rounded,
+                          size: 20,
+                        ),
+                        label: Text(
+                          _downloading
+                              ? '正在下载…'
+                              : _installing
+                              ? '正在调起安装…'
+                              : hasFile
+                              ? '立即安装'
+                              : '下载并安装',
+                        ),
+                      ),
+                    OutlinedButton.icon(
+                      onPressed: widget.onOpenBrowser,
+                      icon: const Icon(Icons.open_in_new_rounded, size: 18),
+                      label: const Text('浏览器打开'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

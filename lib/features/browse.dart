@@ -2304,9 +2304,10 @@ class _ItemPageState extends ConsumerState<ItemPage> {
           await repo.position(id),
           await repo.isWatched(id),
           await repo.assetWatchStats(id),
+          await repo.feedbackState(id),
         ),
         builder: (result, refresh) {
-          final (data, position, watched, localWatch) = result;
+          final (data, position, watched, localWatch, feedback) = result;
           final detail = data.detail;
           final item = detail.asset;
           final effectiveWatch =
@@ -2486,6 +2487,18 @@ class _ItemPageState extends ConsumerState<ItemPage> {
                         label: Text(watched ? '已看' : '标为已看'),
                       ),
                   ],
+                ),
+                const SizedBox(height: 14),
+                _ItemFeedbackCard(
+                  key: ValueKey(
+                    'item-feedback-$id-${feedback.liked}-${feedback.disliked}-${feedback.rating}',
+                  ),
+                  assetId: id,
+                  initial: feedback,
+                  onWatchedAffected: () async {
+                    ref.read(watchedVersionProvider.notifier).state++;
+                    if (context.mounted) await refresh();
+                  },
                 ),
                 if (effectiveWatch != null && effectiveWatch.hasData) ...[
                   const SizedBox(height: 16),
@@ -2916,6 +2929,165 @@ class _ItemWatchStatsCard extends StatelessWidget {
                   ),
                 if (stats.isSkimmed)
                   const PeachMetaChip('快进略看', icon: Icons.fast_forward_rounded),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ItemFeedbackCard extends ConsumerStatefulWidget {
+  const _ItemFeedbackCard({
+    required this.assetId,
+    required this.initial,
+    this.onWatchedAffected,
+    super.key,
+  });
+
+  final int assetId;
+  final AssetFeedbackState initial;
+  final Future<void> Function()? onWatchedAffected;
+
+  @override
+  ConsumerState<_ItemFeedbackCard> createState() => _ItemFeedbackCardState();
+}
+
+class _ItemFeedbackCardState extends ConsumerState<_ItemFeedbackCard> {
+  late AssetFeedbackState _state = widget.initial;
+  bool _busy = false;
+
+  Future<void> _run(
+    Future<AssetFeedbackState> Function(Repository repo) fn,
+  ) async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      final next = await fn(ref.read(repoProvider));
+      if (mounted) setState(() => _state = next);
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(errorText(error))));
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = context.peach;
+    final stars = _state.stars;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: t.surfaceElevated,
+        borderRadius: BorderRadius.circular(PeachTheme.radiusMd),
+        border: Border.all(color: t.border),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                OutlinedButton.icon(
+                  style: _state.liked
+                      ? OutlinedButton.styleFrom(
+                          backgroundColor: t.accentSoft,
+                          foregroundColor: t.accentText,
+                          side: BorderSide(
+                            color: t.accent.withValues(alpha: 0.45),
+                          ),
+                        )
+                      : null,
+                  onPressed: _busy
+                      ? null
+                      : () => _run(
+                          (repo) =>
+                              repo.setLiked(widget.assetId, !_state.liked),
+                        ),
+                  icon: Icon(
+                    _state.liked
+                        ? Icons.favorite_rounded
+                        : Icons.favorite_border_rounded,
+                    size: 18,
+                  ),
+                  label: Text(_state.liked ? '已喜欢' : '喜欢'),
+                ),
+                OutlinedButton.icon(
+                  style: _state.disliked
+                      ? OutlinedButton.styleFrom(
+                          backgroundColor: t.surfaceTonal,
+                          foregroundColor: t.inkPrimary,
+                          side: BorderSide(color: t.border),
+                        )
+                      : null,
+                  onPressed: _busy
+                      ? null
+                      : () => _run((repo) async {
+                          final nextDisliked = !_state.disliked;
+                          final next = await repo.setDisliked(
+                            widget.assetId,
+                            nextDisliked,
+                          );
+                          if (nextDisliked) {
+                            await widget.onWatchedAffected?.call();
+                          }
+                          return next;
+                        }),
+                  icon: Icon(
+                    _state.disliked
+                        ? Icons.thumb_down_rounded
+                        : Icons.thumb_down_outlined,
+                    size: 18,
+                  ),
+                  label: Text(_state.disliked ? '已不喜欢' : '不喜欢'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 2,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: Text(
+                    stars > 0 ? '评分 · $stars 星' : '评分',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: t.inkSecondary,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                for (var s = 1; s <= 5; s++)
+                  IconButton(
+                    tooltip: stars == s ? '取消评分' : '评 $s 星',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: _busy
+                        ? null
+                        : () => _run(
+                            (repo) => repo.setRating(
+                              widget.assetId,
+                              stars == s ? 0 : s * 20,
+                            ),
+                          ),
+                    icon: Icon(
+                      s <= stars
+                          ? Icons.star_rounded
+                          : Icons.star_outline_rounded,
+                      color: s <= stars ? t.accent : t.inkTertiary,
+                      size: 24,
+                    ),
+                  ),
               ],
             ),
           ],

@@ -192,6 +192,9 @@ class AssetDetail {
         json['sample_images'],
       ).map((row) => integer(row['n'])).whereType<int>().toList(),
       oCount = (integer(json['o_count']) ?? 0).clamp(0, 1 << 30),
+      liked = flag(json['liked']),
+      disliked = string(json['feedback']).trim() == 'dislike',
+      rating = (integer(json['rating']) ?? 0).clamp(0, 100),
       playCount = integer(json['play_count']),
       playSeconds = json['play_seconds'] is num
           ? (json['play_seconds'] as num).toDouble()
@@ -208,6 +211,9 @@ class AssetDetail {
   final List<String> performerNames, series, tags;
   final List<int> samples;
   final int oCount;
+  final bool liked;
+  final bool disliked;
+  final int rating;
   final int? playCount, seekCount;
   final double? playSeconds, maxReached, leaveRatio;
 }
@@ -538,4 +544,481 @@ class ServerVersionInfo {
       latestVersion != null &&
       latestVersion!.isNotEmpty &&
       latestVersion != currentVersion;
+}
+
+String normalizeWorkCode(String raw) => raw.trim().toUpperCase();
+
+const _allowedSameOriginImagePaths = <String>{
+  '/cover',
+  '/cover-image',
+  '/jav-image',
+  '/entity-image',
+  '/avatar',
+  '/sample-image',
+  '/sample-thumb',
+};
+
+Uri? _parseSafeSameOriginRelativeUri(String? raw) {
+  if (raw == null) return null;
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty ||
+      !trimmed.startsWith('/') ||
+      trimmed.startsWith('//') ||
+      trimmed.contains('://') ||
+      trimmed.contains('\\') ||
+      trimmed.contains('#')) {
+    return null;
+  }
+  for (final unit in trimmed.codeUnits) {
+    if (unit < 0x20 || unit == 0x7F) return null;
+  }
+  // 在 Uri.tryParse 规范化点段之前，先对原始路径部分做严格检查。
+  final queryIndex = trimmed.indexOf('?');
+  final rawPathBeforeParse = queryIndex >= 0
+      ? trimmed.substring(0, queryIndex)
+      : trimmed;
+  final lowerRawPath = rawPathBeforeParse.toLowerCase();
+  if (rawPathBeforeParse.contains('..') ||
+      rawPathBeforeParse.contains('/.') ||
+      lowerRawPath.contains('%2e') ||
+      lowerRawPath.contains('%2f') ||
+      lowerRawPath.contains('%5c')) {
+    return null;
+  }
+  final uri = Uri.tryParse(trimmed);
+  if (uri == null || uri.hasScheme || uri.hasAuthority) return null;
+  final rawPath = uri.path;
+  final lowerPath = rawPath.toLowerCase();
+  if (!rawPath.startsWith('/') ||
+      rawPath.contains('..') ||
+      lowerPath.contains('%2e') ||
+      lowerPath.contains('%2f') ||
+      lowerPath.contains('%5c')) {
+    return null;
+  }
+  for (final seg in uri.pathSegments) {
+    if (seg == '.' || seg == '..' || seg.contains('\\')) return null;
+    for (final unit in seg.codeUnits) {
+      if (unit < 0x20 || unit == 0x7F) return null;
+    }
+  }
+  return uri;
+}
+
+bool isValidPreviewVideoPath(String? path) {
+  final uri = _parseSafeSameOriginRelativeUri(path);
+  if (uri == null) return false;
+  if (!uri.path.startsWith('/jav-preview/')) return false;
+  return uri.pathSegments.length >= 2 &&
+      uri.pathSegments[0] == 'jav-preview' &&
+      uri.pathSegments[1].isNotEmpty;
+}
+
+String? sanitizeSameOriginImagePath(String? raw) {
+  final uri = _parseSafeSameOriginRelativeUri(raw);
+  if (uri == null) return null;
+  if (!_allowedSameOriginImagePaths.contains(uri.path)) return null;
+  return uri.toString();
+}
+
+String? _sameOriginRelativePath(String raw) => sanitizeSameOriginImagePath(raw);
+
+class OnlinePerformerOption {
+  const OnlinePerformerOption({
+    required this.id,
+    required this.name,
+    this.sourceZhCn = '',
+    this.avatarUrl = '',
+    this.entityId,
+  });
+
+  factory OnlinePerformerOption.fromJson(Json row) => OnlinePerformerOption(
+    id: string(row['id']).trim(),
+    name: string(row['name']).trim(),
+    sourceZhCn: string(row['source_zh_cn']).trim(),
+    avatarUrl: string(row['avatar_url']).trim(),
+    entityId: integer(row['entity_id']),
+  );
+
+  final String id;
+  final String name;
+  final String sourceZhCn;
+  final String avatarUrl;
+  final int? entityId;
+
+  String get displayName => sourceZhCn.isNotEmpty ? sourceZhCn : name;
+}
+
+class OnlineWorkPerson {
+  const OnlineWorkPerson({
+    required this.name,
+    this.sourceZhCn = '',
+    this.entityId,
+    this.dmmId = '',
+  });
+
+  factory OnlineWorkPerson.fromJson(Json row) => OnlineWorkPerson(
+    name: string(row['name']).trim(),
+    sourceZhCn: string(row['source_zh_cn']).trim(),
+    entityId: integer(row['id']),
+    dmmId: string(row['dmm_id']).trim(),
+  );
+
+  final String name;
+  final String sourceZhCn;
+  final int? entityId;
+  final String dmmId;
+
+  String get displayName => sourceZhCn.isNotEmpty ? sourceZhCn : name;
+}
+
+class OnlineCatalogItem {
+  const OnlineCatalogItem({
+    required this.id,
+    required this.code,
+    required this.title,
+    this.date = '',
+    this.preOrder = false,
+    this.coverUrl,
+    this.studioName = '',
+    this.studioEntityId,
+    this.duration,
+    this.tags = const [],
+    this.people = const [],
+  });
+
+  factory OnlineCatalogItem.fromJson(Json row) {
+    final studio = object(row['studio']);
+    final tags = <String>[];
+    for (final tag in objects(row['tags'])) {
+      final name = string(tag['name']).trim();
+      if (name.isNotEmpty) tags.add(name);
+    }
+    final people = <OnlineWorkPerson>[];
+    for (final person in objects(row['people'])) {
+      final parsed = OnlineWorkPerson.fromJson(person);
+      if (parsed.displayName.isNotEmpty) people.add(parsed);
+    }
+    return OnlineCatalogItem(
+      id: string(row['id']).trim(),
+      code: string(row['code']).trim(),
+      title: string(row['title']).trim(),
+      date: string(row['date']).trim(),
+      preOrder: flag(row['pre_order']),
+      coverUrl: _sameOriginRelativePath(string(row['cover_url'])),
+      studioName: string(studio['name']).trim(),
+      studioEntityId: integer(studio['entity_id']),
+      duration: integer(row['duration']),
+      tags: tags,
+      people: people,
+    );
+  }
+
+  final String id;
+  final String code;
+  final String title;
+  final String date;
+  final bool preOrder;
+  final String? coverUrl;
+  final String studioName;
+  final int? studioEntityId;
+  final int? duration;
+  final List<String> tags;
+  final List<OnlineWorkPerson> people;
+
+  String get effectiveCode => code.isNotEmpty ? code : id;
+}
+
+class OnlineCatalogPage {
+  const OnlineCatalogPage({
+    required this.total,
+    required this.page,
+    required this.pages,
+    required this.size,
+    required this.selectedActress,
+    required this.performerOptions,
+    required this.items,
+  });
+
+  factory OnlineCatalogPage.fromJson(Json data) {
+    final options = <OnlinePerformerOption>[];
+    final seenOptions = <String>{};
+    for (final row in objects(data['performer_options'])) {
+      final opt = OnlinePerformerOption.fromJson(row);
+      if (opt.id.isNotEmpty && seenOptions.add(opt.id)) {
+        options.add(opt);
+      }
+    }
+    final items = <OnlineCatalogItem>[];
+    for (final row in objects(data['items'])) {
+      final item = OnlineCatalogItem.fromJson(row);
+      if (item.id.isNotEmpty || item.code.isNotEmpty) {
+        items.add(item);
+      }
+    }
+    final page = (integer(data['page']) ?? 1).clamp(1, 10000);
+    final pages = (integer(data['pages']) ?? 1).clamp(1, 10000);
+    return OnlineCatalogPage(
+      total: integer(data['total']) ?? items.length,
+      page: page,
+      pages: pages,
+      size: integer(data['size']) ?? 24,
+      selectedActress: string(data['selected_actress']).trim(),
+      performerOptions: options,
+      items: items,
+    );
+  }
+
+  final int total;
+  final int page;
+  final int pages;
+  final int size;
+  final String selectedActress;
+  final List<OnlinePerformerOption> performerOptions;
+  final List<OnlineCatalogItem> items;
+
+  bool get hasMore => page < pages;
+}
+
+class JavDetailPerson {
+  const JavDetailPerson({this.id, required this.name, this.hasImage = false});
+
+  factory JavDetailPerson.fromJson(Json row) => JavDetailPerson(
+    id: integer(row['id']),
+    name: string(row['name']).trim(),
+    hasImage: flag(row['has_image']),
+  );
+
+  final int? id;
+  final String name;
+  final bool hasImage;
+}
+
+class JavWorkDetail {
+  const JavWorkDetail({
+    required this.code,
+    required this.title,
+    this.releaseDate = '',
+    this.studio = '',
+    this.duration,
+    this.score,
+    this.summary = '',
+    this.director = '',
+    this.publisher = '',
+    this.hasCover = false,
+    this.coverVersion = '',
+    this.coverUrl,
+    this.sourceImage = false,
+    this.coverMessage = '',
+    this.previewCount = 0,
+    this.performers = '',
+    this.performerRefs = const [],
+    this.tags = const [],
+    this.wanted = false,
+    this.state = 'ready',
+    this.message = '',
+    this.identityAmbiguous = false,
+  });
+
+  factory JavWorkDetail.fromJson(Json data, {String fallbackCode = ''}) {
+    final code = string(data['code']).trim().isNotEmpty
+        ? string(data['code']).trim()
+        : fallbackCode.trim();
+    final performerRefs = <JavDetailPerson>[];
+    final seenNames = <String>{};
+    for (final row in objects(data['performer_refs'])) {
+      final person = JavDetailPerson.fromJson(row);
+      if (person.name.isNotEmpty && seenNames.add(person.name)) {
+        performerRefs.add(person);
+      }
+    }
+    final tags = <String>[];
+    final seenTags = <String>{};
+    for (final row in objects(data['tag_refs'])) {
+      final name = string(row['name']).trim();
+      if (name.isNotEmpty && seenTags.add(name)) tags.add(name);
+    }
+    if (tags.isEmpty && data['tags'] is List) {
+      for (final raw in data['tags'] as List) {
+        final name = string(raw).trim();
+        if (name.isNotEmpty && seenTags.add(name)) tags.add(name);
+      }
+    }
+    final rawScore = data['score'];
+    final score = rawScore is num && rawScore.isFinite ? rawScore : null;
+    final rawPreview = integer(data['preview_count']) ?? 0;
+    return JavWorkDetail(
+      code: code,
+      title: string(data['title']).trim(),
+      releaseDate: string(data['release_date']).trim(),
+      studio: string(data['studio']).trim(),
+      duration: integer(data['duration']),
+      score: score,
+      summary: string(data['summary']).trim(),
+      director: string(data['director']).trim(),
+      publisher: string(data['publisher']).trim(),
+      hasCover: flag(data['has_cover']),
+      coverVersion: string(data['cover_version']).trim(),
+      coverUrl: _sameOriginRelativePath(string(data['cover_url'])),
+      sourceImage: flag(data['source_image']),
+      coverMessage: string(data['cover_message']).trim(),
+      previewCount: rawPreview.clamp(0, 30),
+      performers: string(data['performers']).trim(),
+      performerRefs: performerRefs,
+      tags: tags,
+      wanted: flag(data['wanted']),
+      state: string(data['state']).trim().isEmpty
+          ? 'ready'
+          : string(data['state']).trim(),
+      message: string(data['message']).trim(),
+      identityAmbiguous: flag(data['identity_ambiguous']),
+    );
+  }
+
+  final String code;
+  final String title;
+  final String releaseDate;
+  final String studio;
+  final int? duration;
+  final num? score;
+  final String summary;
+  final String director;
+  final String publisher;
+  final bool hasCover;
+  final String coverVersion;
+  final String? coverUrl;
+  final bool sourceImage;
+  final String coverMessage;
+  final int previewCount;
+  final String performers;
+  final List<JavDetailPerson> performerRefs;
+  final List<String> tags;
+  final bool wanted;
+  final String state;
+  final String message;
+  final bool identityAmbiguous;
+
+  String? get bestCoverPath {
+    if (identityAmbiguous) return null;
+    if (hasCover && code.isNotEmpty) {
+      return Uri(
+        path: '/cover',
+        queryParameters: {
+          'code': code,
+          if (coverVersion.isNotEmpty) 'v': coverVersion,
+        },
+      ).toString();
+    }
+    if (coverUrl != null && coverUrl!.isNotEmpty) return coverUrl;
+    if (sourceImage && code.isNotEmpty) {
+      return Uri(
+        path: '/jav-image',
+        queryParameters: {'code': code, 'image': 'cover'},
+      ).toString();
+    }
+    return null;
+  }
+
+  List<String> get sampleImagePaths => [
+    if (!identityAmbiguous && code.isNotEmpty)
+      for (var i = 0; i < previewCount.clamp(0, 30); i++)
+        Uri(
+          path: '/jav-image',
+          queryParameters: {'code': code, 'image': '$i'},
+        ).toString(),
+  ];
+}
+
+class JavPreviewResult {
+  const JavPreviewResult({
+    required this.state,
+    this.videoUrl = '',
+    this.message = '',
+  });
+
+  factory JavPreviewResult.fromJson(Json data) {
+    final rawState = string(data['preview_state']).trim();
+    final rawUrl = string(data['preview_video_url']).trim();
+    final msg = string(data['preview_message']).trim();
+    if (rawState == 'ready' && isValidPreviewVideoPath(rawUrl)) {
+      return JavPreviewResult(state: 'ready', videoUrl: rawUrl, message: msg);
+    }
+    if (rawState == 'missing') {
+      return JavPreviewResult(state: 'missing', message: msg);
+    }
+    return JavPreviewResult(
+      state: 'unavailable',
+      message: msg.isNotEmpty ? msg : '预告片暂不可用，请稍后重试',
+    );
+  }
+
+  final String state;
+  final String videoUrl;
+  final String message;
+
+  bool get isReady => state == 'ready' && isValidPreviewVideoPath(videoUrl);
+  bool get isMissing => state == 'missing';
+}
+
+class FollowedActress {
+  const FollowedActress({
+    required this.id,
+    required this.name,
+    this.entityId,
+    this.hasImage = false,
+    this.imageVersion = '',
+    this.enabled = true,
+  });
+
+  factory FollowedActress.fromJson(Json row) => FollowedActress(
+    id: integer(row['id']) ?? 0,
+    name: string(row['name']).trim(),
+    entityId: integer(row['entity_id']),
+    hasImage: flag(row['has_image']),
+    imageVersion: string(row['image_version']).trim(),
+    enabled: row.containsKey('enabled') ? flag(row['enabled']) : true,
+  );
+
+  final int id;
+  final String name;
+  final int? entityId;
+  final bool hasImage;
+  final String imageVersion;
+  final bool enabled;
+
+  String? get avatarPath {
+    if (!hasImage || entityId == null || entityId! <= 0) return null;
+    return Uri(
+      path: '/entity-image',
+      queryParameters: {
+        'kind': 'performer',
+        'id': '$entityId',
+        'thumb': '1',
+        if (imageVersion.isNotEmpty) 'v': imageVersion,
+      },
+    ).toString();
+  }
+}
+
+class AssetFeedbackState {
+  const AssetFeedbackState({
+    this.liked = false,
+    this.disliked = false,
+    this.rating = 0,
+  });
+
+  final bool liked;
+  final bool disliked;
+
+  /// 0–100 量纲（与 Peach `asset.rating` 一致；5 星对应 20/40/60/80/100，0 表示未评分）。
+  final int rating;
+
+  int get stars => (rating / 20).round().clamp(0, 5);
+
+  AssetFeedbackState copyWith({bool? liked, bool? disliked, int? rating}) =>
+      AssetFeedbackState(
+        liked: liked ?? this.liked,
+        disliked: disliked ?? this.disliked,
+        rating: rating ?? this.rating,
+      );
 }

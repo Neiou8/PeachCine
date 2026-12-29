@@ -5,6 +5,8 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.media.AudioManager
 import android.media.MediaCodecInfo
@@ -21,6 +23,7 @@ import android.view.View
 import android.view.WindowManager
 import androidx.annotation.OptIn
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
@@ -52,6 +55,7 @@ import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.StandardMessageCodec
 import io.flutter.plugin.platform.PlatformView
 import io.flutter.plugin.platform.PlatformViewFactory
+import java.io.File
 import okhttp3.HttpUrl.Companion.toHttpUrl
 
 @OptIn(UnstableApi::class)
@@ -244,8 +248,15 @@ class MainActivity : FlutterFragmentActivity() {
                     val allowedExternalUrls = setOf(
                         "https://github.com/Neiou8/PeachCine",
                         "https://github.com/Neiou8/PeachCine/issues",
+                        "https://github.com/Neiou8/PeachCine/releases",
                     )
-                    if (raw !in allowedExternalUrls) {
+                    val releaseTagPrefix = "https://github.com/Neiou8/PeachCine/releases/tag/"
+                    val releaseTagPattern = Regex("^[A-Za-z0-9._-]+$")
+                    val isAllowedReleaseTag = raw.startsWith(releaseTagPrefix) && run {
+                        val tag = raw.removePrefix(releaseTagPrefix)
+                        tag.isNotEmpty() && tag != "." && tag != ".." && releaseTagPattern.matches(tag)
+                    }
+                    if (raw !in allowedExternalUrls && !isAllowedReleaseTag) {
                         result.success(false)
                     } else {
                         val opened = runCatching {
@@ -258,6 +269,83 @@ class MainActivity : FlutterFragmentActivity() {
                         }.getOrDefault(false)
                         result.success(opened)
                     }
+                }
+                "getAppVersion" -> {
+                    val info = runCatching {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+                        } else {
+                            @Suppress("DEPRECATION")
+                            packageManager.getPackageInfo(packageName, 0)
+                        }
+                    }.getOrNull()
+                    if (info == null) {
+                        result.success(null)
+                    } else {
+                        val build = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            info.longVersionCode.toString()
+                        } else {
+                            @Suppress("DEPRECATION")
+                            info.versionCode.toString()
+                        }
+                        result.success(mapOf(
+                            "version" to (info.versionName ?: ""),
+                            "build" to build
+                        ))
+                    }
+                }
+                "installApk" -> {
+                    val rawPath = (call.arguments as? String)?.trim().orEmpty()
+                    val outcome = runCatching {
+                        val updatesDir = File(cacheDir, "updates").canonicalFile
+                        val file = File(rawPath).canonicalFile
+                        val updatesPrefix = updatesDir.path + File.separator
+                        if (!file.path.startsWith(updatesPrefix) || !file.isFile || !file.name.endsWith(".apk", ignoreCase = true)) {
+                            return@runCatching "invalid_path"
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+                            val openedSettings = runCatching {
+                                startActivity(
+                                    Intent(
+                                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                        Uri.parse("package:$packageName")
+                                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                )
+                                true
+                            }.getOrDefault(false)
+                            return@runCatching if (openedSettings) "permission_required" else "permission_settings_failed"
+                        }
+                        val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+                        val baseIntent = Intent(Intent.ACTION_VIEW)
+                            .setDataAndType(uri, "application/vnd.android.package-archive")
+                        val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            packageManager.queryIntentActivities(
+                                baseIntent,
+                                PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong())
+                            )
+                        } else {
+                            @Suppress("DEPRECATION")
+                            packageManager.queryIntentActivities(baseIntent, PackageManager.MATCH_DEFAULT_ONLY)
+                        }
+                        val systemInstallers = resolved.mapNotNull { it.activityInfo }.filter { info ->
+                            val flags = info.applicationInfo?.flags ?: 0
+                            (flags and ApplicationInfo.FLAG_SYSTEM) != 0 ||
+                                (flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+                        }
+                        val target = systemInstallers.firstOrNull {
+                            it.packageName.contains("packageinstaller", ignoreCase = true)
+                        } ?: systemInstallers.firstOrNull()
+                        if (target == null) {
+                            return@runCatching "no_installer"
+                        }
+                        grantUriPermission(target.packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        baseIntent
+                            .setComponent(ComponentName(target.packageName, target.name))
+                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                        startActivity(baseIntent)
+                        "started"
+                    }.getOrElse { "failed" }
+                    result.success(outcome)
                 }
                 else -> result.notImplemented()
             }
@@ -305,6 +393,7 @@ class MainActivity : FlutterFragmentActivity() {
         val origin = requireNotNull(call.argument<String>("origin")).toHttpUrl()
         val token = call.argument<String>("token").orEmpty()
         val decoder = call.argument<String>("decoder").orEmpty()
+        val previewOnly = call.argument<Boolean>("previewOnly") == true
         background = call.argument<Boolean>("background") == true
         val future = MediaController.Builder(this,
             SessionToken(this, ComponentName(this, PlaybackService::class.java))).buildAsync()
@@ -315,7 +404,8 @@ class MainActivity : FlutterFragmentActivity() {
             } else {
                 try {
                     future.get()
-                    val active = requireNotNull(PlaybackService.current).configure(origin, token, decoder)
+                    val active = requireNotNull(PlaybackService.current)
+                        .configure(origin, token, decoder, previewOnly)
                     player = active
                     surface?.player = active
                     active.addListener(listener)

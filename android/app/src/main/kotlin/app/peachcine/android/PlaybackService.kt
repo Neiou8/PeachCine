@@ -49,7 +49,12 @@ class PlaybackService : MediaSessionService() {
         session = MediaSession.Builder(this, player).setSessionActivity(openApp).build()
     }
 
-    fun configure(origin: HttpUrl, token: String, decoder: String): ExoPlayer {
+    fun configure(
+        origin: HttpUrl,
+        token: String,
+        decoder: String,
+        previewOnly: Boolean = false
+    ): ExoPlayer {
         val timing = Startup()
         startup = timing
         val client = transport.newBuilder()
@@ -57,9 +62,26 @@ class PlaybackService : MediaSessionService() {
                 val request = chain.request()
                 val url = request.url
                 val path = url.encodedPath
+                val rawLower = path.lowercase()
+                val hasUnsafePath = rawLower.contains("%2e") ||
+                    rawLower.contains("%2f") ||
+                    rawLower.contains("%5c") ||
+                    url.pathSegments.any { seg ->
+                        seg == "." || seg == ".." || seg.contains('\\') ||
+                            seg.any { ch -> ch.code < 0x20 || ch.code == 0x7F }
+                    }
+                val pathAllowed = if (previewOnly) {
+                    url.pathSegments.size >= 2 &&
+                        url.pathSegments[0] == "jav-preview" &&
+                        url.pathSegments[1].isNotEmpty()
+                } else {
+                    path == "/stream" ||
+                        path == "/follow-stream" ||
+                        path.startsWith("/stream/hls/")
+                }
                 if (url.scheme != origin.scheme || url.host != origin.host || url.port != origin.port ||
                     url.username.isNotEmpty() || url.password.isNotEmpty() ||
-                    (path != "/stream" && path != "/follow-stream" && !path.startsWith("/stream/hls/"))) {
+                    hasUnsafePath || !pathAllowed) {
                     throw IOException("Media origin rejected")
                 }
                 val response = chain.proceed(request.newBuilder().header("X-Token", token).build())

@@ -28,6 +28,7 @@ class PlayerPage extends ConsumerStatefulWidget {
     this.media,
     required this.initial,
     this.initialFullscreen = false,
+    this.previewPath,
     super.key,
   });
   final int id, initial;
@@ -35,6 +36,7 @@ class PlayerPage extends ConsumerStatefulWidget {
   final String title;
   final bool follow;
   final bool initialFullscreen;
+  final String? previewPath;
   @override
   ConsumerState<PlayerPage> createState() => _PlayerState();
 }
@@ -102,7 +104,10 @@ class _PlayerState extends ConsumerState<PlayerPage>
   int _mediaGeneration = -1;
   String? _assetCode;
   static String? _cachedDecodeCapabilities;
-  int? get _targetAssetId => widget.follow ? widget.assetId : widget.id;
+  bool get _isPreviewRoute => widget.previewPath != null;
+  bool get isPreview => isValidPreviewVideoPath(widget.previewPath);
+  int? get _targetAssetId =>
+      _isPreviewRoute ? null : (widget.follow ? widget.assetId : widget.id);
   DateTime? _lastRemoteSyncAt;
   bool left = false;
   bool verticalActive = false;
@@ -120,6 +125,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
   final loadedSubtitles = <String, Map<String, String>>{};
   final appliedSubtitleOffsets = <String, int>{};
   int subtitleGeneration = 0;
+  int _localSubtitleEditGen = 0;
   bool subtitleMenuOpen = false;
   bool audioMenuOpen = false;
   bool siblingMenuOpen = false;
@@ -137,6 +143,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
       !exiting &&
       _appForeground &&
       !widget.follow &&
+      !isPreview &&
       ended &&
       slider == null &&
       seekGesture == null &&
@@ -172,7 +179,9 @@ class _PlayerState extends ConsumerState<PlayerPage>
       },
     );
     _start();
-    unawaited(_loadCompanion());
+    if (!_isPreviewRoute) {
+      unawaited(_loadCompanion());
+    }
   }
 
   Future<void> _loadCompanion() async {
@@ -279,7 +288,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
     bool reuse, {
     bool allowDecodeCaps = true,
   }) async {
-    if (widget.follow) return null;
+    if (widget.follow || isPreview) return null;
     if (reuse && plan != null) return plan;
     final random = Random.secure();
     final session = List.generate(
@@ -301,7 +310,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
 
   Future<int> _resumeAt(int? retryAt) async {
     if (retryAt != null) return retryAt;
-    if (widget.follow) return 0;
+    if (widget.follow || isPreview) return 0;
     final local = await repo.localProgress(widget.id);
     final remote = await repo.remoteMemoryPosition(widget.id);
     if (local != null) {
@@ -397,6 +406,9 @@ class _PlayerState extends ConsumerState<PlayerPage>
       }
     });
     try {
+      if (widget.previewPath != null && !isPreview) {
+        throw const PeachFailure('预告片地址无效');
+      }
       final db = repo.db;
       final restoreGeneration = ++subtitleGeneration;
       late final StreamPlan? resolved;
@@ -473,7 +485,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
       var restoredOffsetMs = 0;
       loadedSubtitles.clear();
       appliedSubtitleOffsets.clear();
-      if (!widget.follow) {
+      if (!widget.follow && !isPreview) {
         selectedSubtitle = await db.setting(_subtitlePref);
         initialSubtitle = selectedSubtitle == null || selectedSubtitle == 'off'
             ? null
@@ -504,6 +516,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
         'token': repo.api.playbackHeaders['X-Token'],
         'decoder': softwareRetry ? 'software' : decoderMode,
         'background': allowBackground,
+        'previewOnly': isPreview,
       });
       if (!mounted || exiting || !identical(_owner, this)) return;
       await _applySubtitleStyle();
@@ -512,7 +525,9 @@ class _PlayerState extends ConsumerState<PlayerPage>
       prepareMs = startupClock.elapsedMilliseconds;
       final autoPlay = !_openingRelated;
       final setMediaFuture = _setMedia(
-        widget.follow
+        isPreview
+            ? widget.previewPath!
+            : widget.follow
             ? route('/follow-stream', {
                 'id': '${widget.id}',
                 if (widget.media != null) 'media': '${widget.media}',
@@ -557,7 +572,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
       }
       if (speed != 1.0) unawaited(command('setSpeed', speed));
 
-      if (!widget.follow && !recorded) {
+      if (!widget.follow && !isPreview && !recorded) {
         recorded = true;
         unawaited(
           repo.recordPlay(widget.id, initial, widget.title).catchError((
@@ -567,10 +582,11 @@ class _PlayerState extends ConsumerState<PlayerPage>
           }),
         );
       }
-      if (!widget.follow && !exiting && identical(_owner, this)) {
-        if (initialSubtitle == null && selectedSubtitle != 'off') {
-          unawaited(_restoreSubtitle(restoreGeneration));
-        }
+      if (!widget.follow &&
+          !_isPreviewRoute &&
+          !exiting &&
+          identical(_owner, this)) {
+        unawaited(_restoreSubtitle(restoreGeneration));
         if (siblings.isEmpty) {
           unawaited(
             repo
@@ -624,9 +640,15 @@ class _PlayerState extends ConsumerState<PlayerPage>
     bool autoPlay = true,
   }) async {
     final hls =
-        path.contains('.m3u8') || path == plan?.path && plan?.protocol == 'hls';
+        path.contains('.m3u8') ||
+        (!widget.follow &&
+            !isPreview &&
+            path == plan?.path &&
+            plan?.protocol == 'hls');
     protocol = hls
         ? 'HLS'
+        : isPreview
+        ? '预告片'
         : widget.follow
         ? '关注视频'
         : 'Range';
@@ -636,7 +658,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
       'hls': hls,
       'startPositionMs': initial,
       'autoPlay': autoPlay,
-      'subtitlesOff': selectedSubtitle == 'off',
+      'subtitlesOff': isPreview || selectedSubtitle == 'off',
       'subtitle': ?initialSubtitle,
     });
     if (generation != null) _mediaGeneration = generation;
@@ -666,7 +688,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
     if (response != null) responseMs = start + response;
     if (frame != null && firstFrameMs == null) {
       firstFrameMs = start + frame;
-      if (!widget.follow) timeline ??= _index();
+      if (!widget.follow && !isPreview) timeline ??= _index();
     }
     aheadMs = integer(message['aheadMs']) ?? 0;
     final status = integer(message['status']);
@@ -1310,6 +1332,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
   }
 
   Future<void> _save({bool forceSync = false}) async {
+    if (_isPreviewRoute) return;
     // 仅当前活跃播放器（或正在退出保存自身进度）可写进度，防止多播放器
     // 共享全局事件流时旧实例串写其它作品的进度/观看状态。
     if (!identical(_owner, this) && !exiting) return;
@@ -1405,20 +1428,31 @@ class _PlayerState extends ConsumerState<PlayerPage>
   Future<void> _applyLoadedSubtitle(
     SubtitleTrack track,
     String text,
-    int generation,
-  ) async {
+    int generation, {
+    int? expectedEditGen,
+  }) async {
+    bool editStale() =>
+        expectedEditGen != null && expectedEditGen != _localSubtitleEditGen;
     final data = {'id': track.id, 'text': text, 'name': track.name};
     final savedOffset = await _loadSavedSubtitleOffset(track.id);
-    if (!mounted || exiting || generation != subtitleGeneration) return;
+    if (!mounted ||
+        exiting ||
+        generation != subtitleGeneration ||
+        editStale()) {
+      return;
+    }
     final opEpoch = _subtitleOps.bumpEpoch();
     await _subtitleOps.enqueue(() async {
       if (!mounted ||
           exiting ||
           generation != subtitleGeneration ||
+          editStale() ||
           opEpoch != _subtitleOps.epoch) {
         return;
       }
-      final switchingTrack = selectedSubtitle != track.id;
+      final switchingTrack =
+          selectedSubtitle != track.id ||
+          !loadedSubtitles.containsKey(track.id);
       final targetOffsetMs = switchingTrack ? savedOffset : subtitleOffsetMs;
       final needsForceReload =
           appliedSubtitleOffsets[track.id] != null &&
@@ -1433,7 +1467,12 @@ class _PlayerState extends ConsumerState<PlayerPage>
         if (needsForceReload) 'forceReload': true,
       });
       appliedSubtitleOffsets[track.id] = targetOffsetMs;
-      if (!mounted || exiting || generation != subtitleGeneration) return;
+      if (!mounted ||
+          exiting ||
+          generation != subtitleGeneration ||
+          editStale()) {
+        return;
+      }
       setState(() {
         selectedSubtitle = track.id;
         if (switchingTrack) subtitleOffsetMs = targetOffsetMs;
@@ -1443,27 +1482,133 @@ class _PlayerState extends ConsumerState<PlayerPage>
   }
 
   Future<void> _restoreSubtitle(int generation) async {
+    final startEditGen = _localSubtitleEditGen;
+    bool isStale() =>
+        !mounted ||
+        exiting ||
+        generation != subtitleGeneration ||
+        startEditGen != _localSubtitleEditGen;
     try {
+      final syncOn = await repo.isSyncEnabled();
+      if (isStale()) return;
       final saved = await repo.db.setting(_subtitlePref);
-      final selected =
-          saved ??
-          string(
-            (await repo.api.json('/api/subtitles/memory', {
-              'video': 'item:${widget.id}',
-            }))['selected'],
-          );
-      if (selected.isEmpty ||
-          selected == 'off' ||
-          !mounted ||
-          generation != subtitleGeneration) {
+      if (isStale()) return;
+      // 同步关闭且本机已有显式偏好时，不额外回拉远端记忆。
+      if (!syncOn && saved != null) {
+        if (saved == 'off' || loadedSubtitles.containsKey(saved)) return;
+        final tracks = await _tracks();
+        if (isStale()) return;
+        for (final track in tracks.where(
+          (track) => track.id == saved && track.playable,
+        )) {
+          await _selectSubtitle(track, generation);
+          break;
+        }
         return;
       }
-      final tracks = await _tracks();
+      final remote = await repo.fetchRemoteSubtitleMemory(widget.id);
+      if (isStale()) return;
+      final pending = syncOn
+          ? await repo.pendingSubtitleOutboxFields(widget.id)
+          : (hasSelected: false, offsetKeys: const <String>{});
+      if (isStale()) return;
+
+      // 1) 回拉远端字幕偏移：写入前再次复核本机修改代次与待发字段，避免覆盖防抖期或并发修改。
+      for (final entry in remote.offsets.entries) {
+        if (isStale()) return;
+        final latestPending = syncOn
+            ? await repo.pendingSubtitleOutboxFields(widget.id)
+            : pending;
+        if (isStale() || latestPending.offsetKeys.contains(entry.key)) continue;
+        final clamped = clampSubtitleOffsetMs(entry.value);
+        final localRaw = await repo.db.setting(_subtitleOffsetPref(entry.key));
+        if (isStale() || (!syncOn && localRaw != null)) continue;
+        if (localRaw != '$clamped') {
+          await repo.db.setSetting(_subtitleOffsetPref(entry.key), '$clamped');
+        }
+      }
+
+      // 2) 确定目标选轨：写库前再次复核本机修改代次与待发字段。
+      if (isStale()) return;
+      final latestPending = syncOn
+          ? await repo.pendingSubtitleOutboxFields(widget.id)
+          : pending;
+      if (isStale()) return;
+      final latestSaved = await repo.db.setting(_subtitlePref);
+      if (isStale()) return;
+      String? targetSelected;
+      if (latestPending.hasSelected) {
+        targetSelected = latestSaved;
+      } else if (remote.explicit) {
+        targetSelected = remote.selected ?? 'off';
+        if (latestSaved != targetSelected) {
+          if (isStale()) return;
+          await repo.db.setSetting(_subtitlePref, targetSelected);
+        }
+      } else {
+        targetSelected = latestSaved;
+      }
+      if (isStale()) return;
+      if (targetSelected == null || targetSelected.isEmpty) return;
+
+      if (targetSelected == 'off') {
+        if (selectedSubtitle != 'off') {
+          final clearEpoch = _subtitleOps.bumpEpoch();
+          await _subtitleOps.enqueue(() async {
+            if (isStale() || clearEpoch != _subtitleOps.epoch) {
+              return;
+            }
+            await _channel.invokeMethod<void>('clearSubtitle');
+          });
+          if (isStale()) return;
+          setState(() {
+            selectedSubtitle = 'off';
+            subtitleOffsetMs = 0;
+          });
+        }
+        return;
+      }
+
+      // 若目标轨道已加载，检查偏移是否随远端回拉发生变化。
+      if (selectedSubtitle == targetSelected &&
+          loadedSubtitles.containsKey(targetSelected)) {
+        final targetOffset = await _loadSavedSubtitleOffset(targetSelected);
+        if (isStale()) return;
+        if (appliedSubtitleOffsets[targetSelected] != targetOffset) {
+          setState(() => subtitleOffsetMs = targetOffset);
+          final epoch = _subtitleOps.bumpEpoch();
+          await _enqueueSubtitleOffset(targetSelected, targetOffset, epoch);
+        }
+        return;
+      }
+
+      // 优先从本机/服务端轨道清单加载；若为远端在线 VTT 且本机无缓存，则从 /api/subtitles/memory/track/ 拉取。
+      final tracks = await _tracks(allowFallback: true);
+      if (isStale()) return;
       for (final track in tracks.where(
-        (track) => track.id == selected && track.playable,
+        (track) => track.id == targetSelected && track.playable,
       )) {
-        await _selectSubtitle(track, generation);
-        break;
+        await _selectSubtitle(track, generation, expectedEditGen: startEditGen);
+        return;
+      }
+      for (final remoteTrack in remote.tracks.where(
+        (track) => track.id == targetSelected,
+      )) {
+        final text = await repo.fetchRemoteSubtitleTrackText(remoteTrack.src);
+        if (isStale()) return;
+        if (text != null) {
+          await _applyLoadedSubtitle(
+            SubtitleTrack({
+              'id': remoteTrack.id,
+              'name': remoteTrack.name,
+              'playable': true,
+            }),
+            text,
+            generation,
+            expectedEditGen: startEditGen,
+          );
+          return;
+        }
       }
     } on PeachFailure {
       // A subtitle unavailable at startup must not interrupt video playback.
@@ -1476,7 +1621,10 @@ class _PlayerState extends ConsumerState<PlayerPage>
     SubtitleTrack track,
     int generation, {
     bool notifyRebuild = false,
+    int? expectedEditGen,
   }) async {
+    bool editStale() =>
+        expectedEditGen != null && expectedEditGen != _localSubtitleEditGen;
     final alreadyLoaded = loadedSubtitles.containsKey(track.id);
     final Map<String, String> data;
     if (alreadyLoaded) {
@@ -1491,20 +1639,28 @@ class _PlayerState extends ConsumerState<PlayerPage>
         );
       }
       final text = await repo.subtitle(widget.id, track);
-      if (text == null) return;
+      if (text == null || editStale()) return;
       data = {'id': track.id, 'text': text, 'name': track.name};
     }
     final savedOffset = await _loadSavedSubtitleOffset(track.id);
-    if (!mounted || exiting || generation != subtitleGeneration) return;
+    if (!mounted ||
+        exiting ||
+        generation != subtitleGeneration ||
+        editStale()) {
+      return;
+    }
     final opEpoch = _subtitleOps.bumpEpoch();
     await _subtitleOps.enqueue(() async {
       if (!mounted ||
           exiting ||
           generation != subtitleGeneration ||
+          editStale() ||
           opEpoch != _subtitleOps.epoch) {
         return;
       }
-      final switchingTrack = selectedSubtitle != track.id;
+      final switchingTrack =
+          selectedSubtitle != track.id ||
+          !loadedSubtitles.containsKey(track.id);
       final targetOffsetMs = switchingTrack ? savedOffset : subtitleOffsetMs;
       final needsForceReload =
           appliedSubtitleOffsets[track.id] != null &&
@@ -1519,7 +1675,12 @@ class _PlayerState extends ConsumerState<PlayerPage>
         if (needsForceReload) 'forceReload': true,
       });
       appliedSubtitleOffsets[track.id] = targetOffsetMs;
-      if (!mounted || exiting || generation != subtitleGeneration) return;
+      if (!mounted ||
+          exiting ||
+          generation != subtitleGeneration ||
+          editStale()) {
+        return;
+      }
       setState(() {
         selectedSubtitle = track.id;
         if (switchingTrack) subtitleOffsetMs = targetOffsetMs;
@@ -1531,6 +1692,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
   void _scheduleSubtitleOffsetApply() {
     final id = selectedSubtitle;
     if (id == null || id == 'off' || !loadedSubtitles.containsKey(id)) return;
+    _localSubtitleEditGen++;
     final targetOffsetMs = subtitleOffsetMs;
     final epoch = _subtitleOps.bumpEpoch();
     subtitleOffsetTimer?.cancel();
@@ -1573,6 +1735,11 @@ class _PlayerState extends ConsumerState<PlayerPage>
         unawaited(
           repo.db
               .setSetting(_subtitleOffsetPref(id), '$targetOffsetMs')
+              .catchError((Object _) {}),
+        );
+        unawaited(
+          repo
+              .syncSubtitleMemory(widget.id, offsets: {id: targetOffsetMs})
               .catchError((Object _) {}),
         );
       } on PlatformException {
@@ -1831,6 +1998,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
       );
       _refreshSubtitleSheet = null;
       if (choice == null || !mounted) return;
+      _localSubtitleEditGen++;
       subtitleOffsetTimer?.cancel();
       subtitleOffsetTimer = null;
       final generation = ++subtitleGeneration;
@@ -1853,6 +2021,20 @@ class _PlayerState extends ConsumerState<PlayerPage>
         await _applyLoadedSubtitle(picked.track, picked.text, onlineGen);
         if (mounted && selectedSubtitle == picked.track.id) {
           await repo.db.setSetting(_subtitlePref, picked.track.id);
+          unawaited(
+            repo
+                .syncSubtitleMemory(
+                  widget.id,
+                  selected: picked.track.id,
+                  includeSelected: true,
+                  track: {
+                    'id': picked.track.id,
+                    'name': picked.track.name,
+                    'text': picked.text,
+                  },
+                )
+                .catchError((Object _) {}),
+          );
           _flashAction(Icons.subtitles_rounded, '已加载在线字幕');
         } else {
           _restoreDisplayedSubtitleOffset();
@@ -1869,10 +2051,31 @@ class _PlayerState extends ConsumerState<PlayerPage>
           subtitleOffsetMs = 0;
         });
         await repo.db.setSetting(_subtitlePref, 'off');
+        unawaited(
+          repo
+              .syncSubtitleMemory(
+                widget.id,
+                selected: 'off',
+                includeSelected: true,
+              )
+              .catchError((Object _) {}),
+        );
       } else if (choice is SubtitleTrack) {
         await _selectSubtitle(choice, generation, notifyRebuild: true);
         if (mounted && selectedSubtitle == choice.id) {
           await repo.db.setSetting(_subtitlePref, choice.id);
+          unawaited(
+            repo
+                .syncSubtitleMemory(
+                  widget.id,
+                  selected: choice.id,
+                  includeSelected: true,
+                  track: choice.id.startsWith('subtitlecat:')
+                      ? loadedSubtitles[choice.id]
+                      : null,
+                )
+                .catchError((Object _) {}),
+          );
         } else {
           _restoreDisplayedSubtitleOffset();
         }
@@ -1922,6 +2125,11 @@ class _PlayerState extends ConsumerState<PlayerPage>
         unawaited(
           repo.db
               .setSetting(_subtitleOffsetPref(subId), '$subtitleOffsetMs')
+              .catchError((Object _) {}),
+        );
+        unawaited(
+          repo
+              .syncSubtitleMemory(widget.id, offsets: {subId: subtitleOffsetMs})
               .catchError((Object _) {}),
         );
       }
@@ -2158,7 +2366,10 @@ class _PlayerState extends ConsumerState<PlayerPage>
                 ),
               ),
             ),
-          if (!pip && !widget.follow && (seekPreview != null || slider != null))
+          if (!pip &&
+              !widget.follow &&
+              !isPreview &&
+              (seekPreview != null || slider != null))
             IgnorePointer(
               child: Align(
                 alignment: isImmersive
@@ -2408,7 +2619,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
           playing: displayPlaying,
           canSeek: canSeek,
           fullscreen: isImmersive,
-          showSubtitle: !widget.follow,
+          showSubtitle: !widget.follow && !isPreview,
           subtitleActive: selectedSubtitle != null && selectedSubtitle != 'off',
           speed: speed,
           seekStepSeconds: seekStepSeconds,
@@ -2750,6 +2961,61 @@ class _PlayerState extends ConsumerState<PlayerPage>
     bool shrinkWrap = false,
   }) {
     final t = context.peach;
+    if (isPreview) {
+      return ListView(
+        shrinkWrap: shrinkWrap,
+        physics: shrinkWrap ? const NeverScrollableScrollPhysics() : null,
+        padding: const EdgeInsets.fromLTRB(16, 14, 16, 28),
+        children: [
+          Material(
+            color: t.surfaceElevated,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(PeachTheme.radiusLg),
+              side: BorderSide(color: t.border),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Container(
+                    width: 40,
+                    height: 40,
+                    decoration: BoxDecoration(
+                      color: t.accentSoft,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Icon(
+                      Icons.play_circle_outline_rounded,
+                      color: t.accent,
+                      size: 22,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '预告片预览',
+                          style: Theme.of(context).textTheme.titleMedium
+                              ?.copyWith(fontWeight: FontWeight.w600),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          '仅播放官方预告片段，不会写入续播进度、观看历史、已看状态或真实观看统计。',
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      );
+    }
     final aid = _targetAssetId;
 
     return ListView(

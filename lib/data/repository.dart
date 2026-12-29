@@ -104,7 +104,12 @@ class PeachApi {
           final isGet = request.method == 'GET';
           final writeViolation = isGet
               ? null
-              : validateWrite(request.method, request.uri.path, request.data);
+              : validateWrite(
+                  request.method,
+                  request.uri.path,
+                  request.data,
+                  params: request.uri.queryParameters,
+                );
           final gateBlocked = !isGet && !writeGate();
           if (request.uri.origin != server.origin.origin ||
               writeViolation != null ||
@@ -169,22 +174,76 @@ class PeachApi {
     '/api/watch-later',
     '/api/wants',
     '/api/feedback',
+    '/api/preference',
   };
-  static const _allowedPutPaths = {'/api/player/memory'};
+  static const _allowedPutPaths = {
+    '/api/player/memory',
+    '/api/subtitles/memory',
+  };
 
   bool Function() writeGate = () => false;
 
-  static String? validateWrite(String method, String path, Object? data) {
+  static final _subtitleMemoryVideoKey = RegExp(r'^item:[1-9][0-9]*$');
+
+  static bool _isValidSubtitleOffsetKey(String key) =>
+      key.isNotEmpty &&
+      key.length <= 1024 &&
+      (key.startsWith('native:') ||
+          key.startsWith('sidecar:') ||
+          key.startsWith('file:') ||
+          key.startsWith('subtitlecat:'));
+
+  static String _stripBom(String text) =>
+      text.startsWith('\uFEFF') ? text.substring(1) : text;
+
+  static String? validateWrite(
+    String method,
+    String path,
+    Object? data, {
+    Map<String, dynamic> params = const {},
+  }) {
     final body = data is Map ? data : null;
     if (method == 'POST') {
       if (!_allowedPostPaths.contains(path)) {
         return '该写入接口不在 PeachCine 的观影同步范围内';
       }
-      if (path == '/api/feedback' &&
-          body?['kind'] != 'seen' &&
-          body?['kind'] != 'o' &&
-          body?['kind'] != 'o-undo') {
-        return '该反馈操作不在 PeachCine 的观影同步范围内';
+      if (path == '/api/feedback') {
+        if (body == null || body['id'] is! int || (body['id'] as int) <= 0) {
+          return '反馈操作缺少有效的作品标识';
+        }
+        final kind = body['kind'];
+        if (kind == 'seen' ||
+            kind == 'dislike' ||
+            kind == 'o' ||
+            kind == 'o-undo') {
+          if (body.length != 2 ||
+              !body.containsKey('id') ||
+              !body.containsKey('kind')) {
+            return '该反馈操作包含不允许的字段';
+          }
+        } else if (kind == 'rate') {
+          if (body.length != 3 ||
+              !body.containsKey('id') ||
+              !body.containsKey('kind') ||
+              !body.containsKey('value')) {
+            return '该评分操作包含不允许的字段';
+          }
+          final value = body['value'];
+          if (value is! int || value < 0 || value > 100) {
+            return '评分值超出有效范围（0–100）';
+          }
+        } else {
+          return '该反馈操作不在 PeachCine 的观影同步范围内';
+        }
+      }
+      if (path == '/api/preference') {
+        if (body == null ||
+            body.length != 2 ||
+            body['id'] is! int ||
+            (body['id'] as int) <= 0 ||
+            body['liked'] is! bool) {
+          return '该偏好操作不在 PeachCine 的观影同步范围内';
+        }
       }
       if (path == '/api/wants' &&
           body?['action'] != 'add' &&
@@ -196,6 +255,68 @@ class PeachApi {
     if (method == 'PUT') {
       if (!_allowedPutPaths.contains(path)) {
         return '该写入接口不在 PeachCine 的观影同步范围内';
+      }
+      if (path == '/api/subtitles/memory') {
+        final video = params['video'];
+        if (video is! String || !_subtitleMemoryVideoKey.hasMatch(video)) {
+          return '字幕记忆 video 参数无效';
+        }
+        if (body == null || body.isEmpty) {
+          return '字幕记忆数据无效';
+        }
+        const allowedKeys = {'selected', 'track', 'subtitle_offsets'};
+        if (body.keys.any((k) => !allowedKeys.contains(k))) {
+          return '字幕记忆包含不允许的字段';
+        }
+        if (body.containsKey('selected')) {
+          final selected = body['selected'];
+          if (selected != null &&
+              (selected is! String ||
+                  selected.isEmpty ||
+                  selected.length > 1024)) {
+            return '字幕选择标识无效';
+          }
+        }
+        if (body.containsKey('track')) {
+          final selected = body['selected'];
+          if (selected is! String || selected.isEmpty) {
+            return '上传字幕轨道时必须指定非空 selected';
+          }
+          final track = body['track'];
+          if (track is! Map ||
+              track.length != 3 ||
+              !track.containsKey('key') ||
+              !track.containsKey('name') ||
+              !track.containsKey('text')) {
+            return '字幕轨道结构无效';
+          }
+          final tKey = track['key'];
+          final tName = track['name'];
+          final tText = track['text'];
+          if (tKey is! String ||
+              tKey != selected ||
+              tName is! String ||
+              tName.isEmpty ||
+              tName.length > 512 ||
+              tText is! String ||
+              !_stripBom(tText).startsWith('WEBVTT')) {
+            return '字幕轨道内容无效';
+          }
+        }
+        if (body.containsKey('subtitle_offsets')) {
+          final offsets = body['subtitle_offsets'];
+          if (offsets is! Map) {
+            return '字幕偏移结构无效';
+          }
+          for (final entry in offsets.entries) {
+            if (entry.key is! String ||
+                !_isValidSubtitleOffsetKey(entry.key as String) ||
+                entry.value is! int ||
+                (entry.value as int).abs() > 60000) {
+              return '字幕偏移值无效';
+            }
+          }
+        }
       }
       return null;
     }
@@ -230,7 +351,15 @@ class PeachApi {
     CancelToken? cancelToken,
   }) async {
     final uri = server.resolve(path);
-    final violation = validateWrite(method, uri.path, body);
+    final target = params.isEmpty
+        ? uri
+        : uri.replace(queryParameters: {...uri.queryParameters, ...params});
+    final violation = validateWrite(
+      method,
+      target.path,
+      body,
+      params: target.queryParameters,
+    );
     if (violation != null) {
       throw PeachFailure(violation);
     }
@@ -238,9 +367,6 @@ class PeachApi {
       throw const PeachFailure('Peach 同步已关闭');
     }
     try {
-      final target = params.isEmpty
-          ? uri
-          : uri.replace(queryParameters: {...uri.queryParameters, ...params});
       final response = await _dio.requestUri<Object>(
         target,
         data: body,
@@ -859,6 +985,10 @@ class Repository {
           data['sample_images'],
         ).map((row) => {'n': integer(row['n'])}).toList(),
         'o_count': (_itemCounterInt(data, 'o_count') ?? 0).clamp(0, 1 << 30),
+        if (data.containsKey('liked')) 'liked': flag(data['liked']),
+        if (data.containsKey('feedback')) 'feedback': string(data['feedback']),
+        if (data.containsKey('rating'))
+          'rating': (integer(data['rating']) ?? 0).clamp(0, 100),
         if (_itemCounterInt(data, 'play_count') != null)
           'play_count': _itemCounterInt(data, 'play_count'),
         if (_itemCounterDouble(data, 'play_seconds') != null)
@@ -884,6 +1014,7 @@ class Repository {
             startRev,
           );
         }
+        await _seedFeedbackIfAbsent(id, data, startRev, fetchSeq);
         await _seedWatchStatsIfAbsent(id, asset, data, startRev, fetchSeq);
       }
       return (detail: AssetDetail(asset, sanitized), cached: false);
@@ -1084,8 +1215,7 @@ class Repository {
       final syncOn = await isSyncEnabled();
       if (_disposed) return;
       final prevOutbox = syncOn ? await _readOutbox('progress', '$id') : null;
-      final checkpointNow =
-          (prevOutbox != null && now <= prevOutbox.updatedAt)
+      final checkpointNow = (prevOutbox != null && now <= prevOutbox.updatedAt)
           ? prevOutbox.updatedAt + 1
           : now;
       await db.customStatement(
@@ -1139,7 +1269,10 @@ class Repository {
         ],
       );
       if (syncOn &&
-          (syncRemote || safeDeltaMs > 0 || safeSeeks > 0 || prevOutbox != null)) {
+          (syncRemote ||
+              safeDeltaMs > 0 ||
+              safeSeeks > 0 ||
+              prevOutbox != null)) {
         final prev = prevOutbox;
         final prevDelta = integer(prev?.payload['delta_ms']) ?? 0;
         final prevSeeks = integer(prev?.payload['seeks']) ?? 0;
@@ -1165,13 +1298,35 @@ class Repository {
               prevAmbBaseSeeks != null)
             'ambiguous_base_seeks': prevAmbBaseSeeks,
         }, checkpointNow);
+        if (finished) {
+          await db.customStatement(
+            'UPDATE asset_feedback SET disliked=0, updated_at=? WHERE server_key=? AND asset_id=? AND disliked=1',
+            [checkpointNow, _serverKey, id],
+          );
+          await db.customStatement(
+            'DELETE FROM sync_outbox WHERE domain=? AND entity_key=?',
+            ['dislike', '$id'],
+          );
+        }
         if (syncRemote) {
           shouldFlushProgress = true;
           if (finished) {
-            await _upsertOutbox('watched', '$id', {'watched': true}, checkpointNow);
+            await _upsertOutbox('watched', '$id', {
+              'watched': true,
+              'feedback': 'seen',
+            }, checkpointNow);
             shouldFlushWatched = true;
           }
         }
+      } else if (finished) {
+        await db.customStatement(
+          'UPDATE asset_feedback SET disliked=0, updated_at=? WHERE server_key=? AND asset_id=? AND disliked=1',
+          [checkpointNow, _serverKey, id],
+        );
+        await db.customStatement(
+          'DELETE FROM sync_outbox WHERE domain IN (?,?) AND entity_key=?',
+          ['watched', 'dislike', '$id'],
+        );
       }
       written = true;
     });
@@ -1530,6 +1685,7 @@ class Repository {
   }) async {
     if (_disposed) return;
     final syncOn = syncRemote && await isSyncEnabled();
+    final epoch = _syncEpoch;
     if (_disposed) return;
     final now = db.now;
     _markMutated('watched', '$id');
@@ -1537,8 +1693,26 @@ class Repository {
     final write = db.transaction(() async {
       if (!await _isActiveServerTx()) return;
       await _writeWatchedStatement(id, watched, duration: duration, now: now);
+      if (watched) {
+        await db.customStatement(
+          'UPDATE asset_feedback SET disliked=0, updated_at=? WHERE server_key=? AND asset_id=? AND disliked=1',
+          [now, _serverKey, id],
+        );
+      }
+      await db.customStatement(
+        'DELETE FROM sync_outbox WHERE domain=? AND entity_key=?',
+        ['dislike', '$id'],
+      );
       if (syncOn) {
-        await _upsertOutbox('watched', '$id', {'watched': watched}, now);
+        await _upsertOutbox('watched', '$id', {
+          'watched': watched,
+          'feedback': watched ? 'seen' : 'none',
+        }, now);
+      } else {
+        await db.customStatement(
+          'DELETE FROM sync_outbox WHERE domain=? AND entity_key=?',
+          ['watched', '$id'],
+        );
       }
       written = true;
     });
@@ -1548,7 +1722,7 @@ class Repository {
     if (!written || _disposed) return;
     onWatchedChanged?.call();
     if (syncOn) {
-      unawaited(_flushEntity('watched', '$id'));
+      unawaited(_flushEntity('watched', '$id', requiredEpoch: epoch));
     }
   }
 
@@ -1613,6 +1787,622 @@ class Repository {
       ),
       _ => error,
     };
+  }
+
+  static PeachFailure _mapOnlineCatalogFailure(PeachFailure error) {
+    if (error.status == 404) {
+      return const PeachFailure(
+        '当前 Peach 服务端暂不支持在线作品目录，请升级服务端后重试',
+        status: 404,
+      );
+    }
+    return switch (error.code) {
+      'api.feeds.catalogUnavailable' => const PeachFailure(
+        '在线作品目录暂时无法访问，请检查 Peach 服务端网络或代理设置',
+      ),
+      'errors.feeds.dmmActressIdDigits' => const PeachFailure('出演者标识无效'),
+      _ => error,
+    };
+  }
+
+  static bool _isGenericNotFoundMessage(String message) =>
+      message.isEmpty || message == '服务端没有找到该资源' || message.startsWith('HTTP ');
+
+  static PeachFailure _mapJavDetailFailure(PeachFailure error) {
+    if (error.status == 404) {
+      if (!_isGenericNotFoundMessage(error.message)) {
+        return error;
+      }
+      return const PeachFailure('未找到该作品的在线详情，或当前服务端未开启该接口', status: 404);
+    }
+    return error;
+  }
+
+  /// 读取 Peach 服务端已关注的女优（来自只读 `GET /api/feeds` 订阅源清单）。
+  /// 同名去重时优先保留带有效 `entityId` 的记录。
+  Future<List<FollowedActress>> followedActresses() async {
+    if (_disposed || !await _isActiveServerTx()) return const [];
+    try {
+      final data = await api.json('/api/feeds');
+      if (_disposed || !await _isActiveServerTx()) return const [];
+      final candidates = <FollowedActress>[];
+      for (final row in objects(data['sources'])) {
+        final item = FollowedActress.fromJson(row);
+        if (item.name.isEmpty || !item.enabled) continue;
+        candidates.add(item);
+      }
+      // 带 entityId 的记录排前，同名去重时优先保留可跳转人物主页的条目。
+      candidates.sort((a, b) {
+        final aHas = (a.entityId ?? 0) > 0 ? 0 : 1;
+        final bHas = (b.entityId ?? 0) > 0 ? 0 : 1;
+        return aHas.compareTo(bHas);
+      });
+      final result = <FollowedActress>[];
+      final seenEntity = <int>{};
+      final seenNames = <String>{};
+      for (final item in candidates) {
+        final entityId = item.entityId;
+        if (entityId != null && entityId > 0) {
+          if (!seenEntity.add(entityId)) continue;
+        }
+        final normName = item.name.toLowerCase();
+        if (!seenNames.add(normName)) continue;
+        result.add(item);
+      }
+      return result;
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  final _appliedRemoteFeedbackSeq = <int, int>{};
+
+  Future<AssetFeedbackState> feedbackState(int assetId) async {
+    if (_disposed) return const AssetFeedbackState();
+    final row = await db
+        .customSelect(
+          'SELECT liked, disliked, rating FROM asset_feedback WHERE server_key=? AND asset_id=?',
+          variables: [Variable(_serverKey), Variable(assetId)],
+        )
+        .getSingleOrNull();
+    if (row == null) return const AssetFeedbackState();
+    return AssetFeedbackState(
+      liked: row.read<int>('liked') == 1,
+      disliked: row.read<int>('disliked') == 1,
+      rating: row.read<int>('rating').clamp(0, 100),
+    );
+  }
+
+  Future<AssetFeedbackState> setLiked(
+    int assetId,
+    bool liked, {
+    bool syncRemote = true,
+  }) async {
+    if (_disposed) return AssetFeedbackState(liked: liked);
+    final syncOn = syncRemote && await isSyncEnabled();
+    final epoch = _syncEpoch;
+    if (_disposed) return AssetFeedbackState(liked: liked);
+    final key = '$assetId';
+    _markMutated('like', key);
+    final now = db.now;
+    var written = false;
+    await db.transaction(() async {
+      if (!await _isActiveServerTx()) return;
+      await db.customStatement(
+        '''
+        INSERT INTO asset_feedback (server_key, asset_id, liked, disliked, rating, updated_at)
+        VALUES (?,?,?,0,0,?)
+        ON CONFLICT(server_key, asset_id) DO UPDATE SET
+          liked = excluded.liked,
+          updated_at = excluded.updated_at
+        ''',
+        [_serverKey, assetId, liked ? 1 : 0, now],
+      );
+      if (syncOn) {
+        await _upsertOutbox('like', key, {'liked': liked}, now);
+      } else {
+        await db.customStatement(
+          'DELETE FROM sync_outbox WHERE domain=? AND entity_key=?',
+          ['like', key],
+        );
+      }
+      written = true;
+    });
+    if (written && syncOn && !_disposed) {
+      unawaited(_flushEntity('like', key, requiredEpoch: epoch));
+    }
+    return feedbackState(assetId);
+  }
+
+  Future<AssetFeedbackState> setDisliked(
+    int assetId,
+    bool disliked, {
+    bool syncRemote = true,
+  }) async {
+    if (_disposed) return AssetFeedbackState(disliked: disliked);
+    final syncOn = syncRemote && await isSyncEnabled();
+    final epoch = _syncEpoch;
+    if (_disposed) return AssetFeedbackState(disliked: disliked);
+    final key = '$assetId';
+    _markMutated('watched', key);
+    final now = db.now;
+    var written = false;
+    final write = db.transaction(() async {
+      if (!await _isActiveServerTx()) return;
+      await db.customStatement(
+        '''
+        INSERT INTO asset_feedback (server_key, asset_id, liked, disliked, rating, updated_at)
+        VALUES (?,?,0,?,0,?)
+        ON CONFLICT(server_key, asset_id) DO UPDATE SET
+          disliked = excluded.disliked,
+          updated_at = excluded.updated_at
+        ''',
+        [_serverKey, assetId, disliked ? 1 : 0, now],
+      );
+      if (disliked) {
+        await _writeWatchedStatement(assetId, false, now: now);
+      }
+      await db.customStatement(
+        'DELETE FROM sync_outbox WHERE domain=? AND entity_key=?',
+        ['dislike', key],
+      );
+      if (syncOn) {
+        await _upsertOutbox('watched', key, {
+          'watched': false,
+          'feedback': disliked ? 'dislike' : 'none',
+        }, now);
+      } else {
+        await db.customStatement(
+          'DELETE FROM sync_outbox WHERE domain=? AND entity_key=?',
+          ['watched', key],
+        );
+      }
+      written = true;
+    });
+    if (disliked) {
+      progressVersion++;
+      progressSaved = write.catchError((Object _) {});
+    }
+    await write;
+    if (written && !_disposed) {
+      if (disliked) onWatchedChanged?.call();
+      if (syncOn) {
+        unawaited(_flushEntity('watched', key, requiredEpoch: epoch));
+      }
+    }
+    return feedbackState(assetId);
+  }
+
+  Future<AssetFeedbackState> setRating(
+    int assetId,
+    int rating, {
+    bool syncRemote = true,
+  }) async {
+    final clamped = rating.clamp(0, 100);
+    if (_disposed) return AssetFeedbackState(rating: clamped);
+    final syncOn = syncRemote && await isSyncEnabled();
+    final epoch = _syncEpoch;
+    if (_disposed) return AssetFeedbackState(rating: clamped);
+    final key = '$assetId';
+    _markMutated('rate', key);
+    final now = db.now;
+    var written = false;
+    await db.transaction(() async {
+      if (!await _isActiveServerTx()) return;
+      await db.customStatement(
+        '''
+        INSERT INTO asset_feedback (server_key, asset_id, liked, disliked, rating, updated_at)
+        VALUES (?,?,0,0,?,?)
+        ON CONFLICT(server_key, asset_id) DO UPDATE SET
+          rating = excluded.rating,
+          updated_at = excluded.updated_at
+        ''',
+        [_serverKey, assetId, clamped, now],
+      );
+      if (syncOn) {
+        await _upsertOutbox('rate', key, {'value': clamped}, now);
+      } else {
+        await db.customStatement(
+          'DELETE FROM sync_outbox WHERE domain=? AND entity_key=?',
+          ['rate', key],
+        );
+      }
+      written = true;
+    });
+    if (written && syncOn && !_disposed) {
+      unawaited(_flushEntity('rate', key, requiredEpoch: epoch));
+    }
+    return feedbackState(assetId);
+  }
+
+  /// 同步外挂字幕选择与时间轴偏移到 Peach（`PUT /api/subtitles/memory`）。
+  /// 同步关闭时清除同字段的旧待发队列，避免重新开启同步后旧队列覆盖较新的本机操作。
+  Future<void> syncSubtitleMemory(
+    int assetId, {
+    String? selected,
+    bool includeSelected = false,
+    Map<String, String>? track,
+    Map<String, int>? offsets,
+  }) async {
+    if (assetId <= 0 || _disposed) return;
+    final syncOn = await isSyncEnabled();
+    final epoch = _syncEpoch;
+    if (_disposed) return;
+    final body = <String, dynamic>{};
+    if (includeSelected) {
+      final clean = (selected == null || selected.isEmpty || selected == 'off')
+          ? null
+          : selected;
+      body['selected'] = clean;
+      if (clean != null && track != null) {
+        final rawText = track['text'] ?? '';
+        final text = PeachApi._stripBom(rawText);
+        final name = track['name'] ?? '';
+        if (text.startsWith('WEBVTT') && name.isNotEmpty) {
+          body['track'] = {'key': clean, 'name': name, 'text': text};
+        }
+      }
+    }
+    final validOffsets = <String, int>{};
+    if (offsets != null && offsets.isNotEmpty) {
+      for (final entry in offsets.entries) {
+        final k = entry.key;
+        if (PeachApi._isValidSubtitleOffsetKey(k)) {
+          validOffsets[k] = entry.value.clamp(-60000, 60000);
+        }
+      }
+      if (validOffsets.isNotEmpty) {
+        body['subtitle_offsets'] = validOffsets;
+      }
+    }
+    if (body.isEmpty) return;
+    final key = '$assetId';
+    _markMutated('subtitle', key);
+    final now = db.now;
+    var written = false;
+    await db.transaction(() async {
+      if (!await _isActiveServerTx()) return;
+      final existing = await _readOutbox('subtitle', key);
+      if (!syncOn) {
+        if (existing == null) return;
+        final cleaned = <String, dynamic>{
+          if (existing.payload.containsKey('selected'))
+            'selected': existing.payload['selected'],
+          if (existing.payload.containsKey('track'))
+            'track': existing.payload['track'],
+          if (existing.payload['subtitle_offsets'] is Map)
+            'subtitle_offsets': Map<String, dynamic>.from(
+              existing.payload['subtitle_offsets'] as Map,
+            ),
+        };
+        if (includeSelected) {
+          cleaned.remove('selected');
+          cleaned.remove('track');
+        }
+        if (validOffsets.isNotEmpty && cleaned['subtitle_offsets'] is Map) {
+          final map = cleaned['subtitle_offsets'] as Map<String, dynamic>;
+          for (final k in validOffsets.keys) {
+            map.remove(k);
+          }
+          if (map.isEmpty) cleaned.remove('subtitle_offsets');
+        }
+        if (cleaned.isEmpty) {
+          await db.customStatement(
+            'DELETE FROM sync_outbox WHERE domain=? AND entity_key=?',
+            ['subtitle', key],
+          );
+        } else {
+          await _upsertOutbox('subtitle', key, cleaned, now);
+        }
+        return;
+      }
+      final merged = <String, dynamic>{
+        if (existing != null && existing.payload.containsKey('selected'))
+          'selected': existing.payload['selected'],
+        if (existing != null && existing.payload.containsKey('track'))
+          'track': existing.payload['track'],
+        if (existing != null && existing.payload['subtitle_offsets'] is Map)
+          'subtitle_offsets': Map<String, dynamic>.from(
+            existing.payload['subtitle_offsets'] as Map,
+          ),
+      };
+      if (includeSelected) {
+        // 显式换轨或关闭时先清除旧 track，防止旧在线 VTT 残留配对新 selected。
+        merged.remove('track');
+        merged['selected'] = body['selected'];
+        if (body.containsKey('track')) {
+          merged['track'] = body['track'];
+        }
+      }
+      if (validOffsets.isNotEmpty) {
+        final existingOffsets = merged['subtitle_offsets'] is Map
+            ? Map<String, dynamic>.from(merged['subtitle_offsets'] as Map)
+            : <String, dynamic>{};
+        merged['subtitle_offsets'] = {...existingOffsets, ...validOffsets};
+      }
+      await _upsertOutbox('subtitle', key, merged, now);
+      written = true;
+    });
+    if (written && syncOn && !_disposed) {
+      unawaited(_flushEntity('subtitle', key, requiredEpoch: epoch));
+    }
+  }
+
+  /// 查询某作品在 `sync_outbox` 中尚未发出的字幕记忆字段，用于保护本机待发修改不被远端回拉覆盖。
+  Future<({bool hasSelected, Set<String> offsetKeys})>
+  pendingSubtitleOutboxFields(int assetId) async {
+    if (assetId <= 0 || _disposed) {
+      return (hasSelected: false, offsetKeys: const <String>{});
+    }
+    final entry = await _readOutbox('subtitle', '$assetId');
+    if (entry == null) {
+      return (hasSelected: false, offsetKeys: const <String>{});
+    }
+    final hasSelected = entry.payload.containsKey('selected');
+    final offsetKeys = <String>{};
+    if (entry.payload['subtitle_offsets'] is Map) {
+      for (final k in (entry.payload['subtitle_offsets'] as Map).keys) {
+        if (k is String) offsetKeys.add(k);
+      }
+    }
+    return (hasSelected: hasSelected, offsetKeys: offsetKeys);
+  }
+
+  /// 读取单部作品在 Peach 端保存的字幕记忆（显式开关态、已选字幕、轨道清单与偏移表）。
+  Future<
+    ({
+      bool explicit,
+      String? selected,
+      Map<String, int> offsets,
+      List<({String id, String name, String src})> tracks,
+    })
+  >
+  fetchRemoteSubtitleMemory(int assetId) async {
+    if (assetId <= 0 || _disposed) {
+      return (
+        explicit: false,
+        selected: null,
+        offsets: const <String, int>{},
+        tracks: const <({String id, String name, String src})>[],
+      );
+    }
+    final data = await api.json('/api/subtitles/memory', {
+      'video': 'item:$assetId',
+    });
+    final explicit = data.containsKey('selection_explicit')
+        ? flag(data['selection_explicit'])
+        : data['selected'] != null;
+    final selected = string(data['selected']).trim();
+    final offsets = <String, int>{};
+    final rawOffsets = object(data['subtitle_offsets']);
+    for (final entry in rawOffsets.entries) {
+      final v = integer(entry.value);
+      if (v != null) {
+        offsets[entry.key] = v.clamp(-60000, 60000);
+      }
+    }
+    final tracks = <({String id, String name, String src})>[];
+    for (final row in objects(data['tracks'])) {
+      final id = string(row['key']).trim();
+      final name = string(row['name']).trim();
+      final src = string(row['src']).trim();
+      if (id.isNotEmpty &&
+          src.startsWith('/api/subtitles/memory/track/') &&
+          !src.contains('..')) {
+        tracks.add((id: id, name: name.isEmpty ? id : name, src: src));
+      }
+    }
+    return (
+      explicit: explicit,
+      selected: selected.isEmpty ? null : selected,
+      offsets: offsets,
+      tracks: tracks,
+    );
+  }
+
+  /// 拉取 Peach 字幕记忆中保存的在线字幕 VTT 正文（同源只读 GET）。
+  Future<String?> fetchRemoteSubtitleTrackText(String src) async {
+    if (_disposed ||
+        !src.startsWith('/api/subtitles/memory/track/') ||
+        src.contains('..')) {
+      return null;
+    }
+    if (!await _isActiveServerTx()) return null;
+    try {
+      final text = await api.read<String>(src, type: ResponseType.plain);
+      if (_disposed || !await _isActiveServerTx() || text == null) return null;
+      final clean = PeachApi._stripBom(text);
+      return clean.startsWith('WEBVTT') ? clean : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _seedFeedbackIfAbsent(
+    int id,
+    Json data,
+    int startRev,
+    int fetchSeq,
+  ) async {
+    if (_disposed) return;
+    if (!data.containsKey('liked') &&
+        !data.containsKey('feedback') &&
+        !data.containsKey('rating')) {
+      return;
+    }
+    final key = '$id';
+    if (_mutatedSince('like', key, startRev) ||
+        _mutatedSince('watched', key, startRev) ||
+        _mutatedSince('rate', key, startRev)) {
+      return;
+    }
+    await db.transaction(() async {
+      if (!await _isActiveServerTx()) return;
+      if (fetchSeq < (_appliedRemoteFeedbackSeq[id] ?? 0)) return;
+      final existing = await db
+          .customSelect(
+            'SELECT 1 FROM asset_feedback WHERE server_key=? AND asset_id=?',
+            variables: [Variable(_serverKey), Variable(id)],
+          )
+          .getSingleOrNull();
+      if (existing != null) return;
+      final watchedRow = await db
+          .customSelect(
+            'SELECT finished FROM playback_progress WHERE asset_id=?',
+            variables: [Variable(id)],
+          )
+          .getSingleOrNull();
+      final localWatched =
+          watchedRow != null && watchedRow.read<int>('finished') == 1;
+      final liked = flag(data['liked']);
+      final disliked =
+          !localWatched && string(data['feedback']).trim() == 'dislike';
+      final rating = (integer(data['rating']) ?? 0).clamp(0, 100);
+      _appliedRemoteFeedbackSeq[id] = fetchSeq;
+      if (!liked && !disliked && rating == 0) return;
+      await db.customStatement(
+        'INSERT OR IGNORE INTO asset_feedback (server_key, asset_id, liked, disliked, rating, updated_at) VALUES (?,?,?,?,?,?)',
+        [_serverKey, id, liked ? 1 : 0, disliked ? 1 : 0, rating, db.now],
+      );
+    });
+  }
+
+  Future<OnlineCatalogPage> onlineCatalog({
+    required String performer,
+    String actress = '',
+    int page = 1,
+  }) async {
+    final name = performer.trim();
+    final actressId = actress.trim();
+    if (name.isEmpty && actressId.isEmpty) {
+      throw const PeachFailure('缺少出演者信息，无法查询在线作品');
+    }
+    if (_disposed || !await _isActiveServerTx()) {
+      throw const PeachFailure('服务器已切换，在线作品加载已取消');
+    }
+    try {
+      final data = await api.json('/api/jav/catalog', {
+        if (name.isNotEmpty) 'performer': name,
+        if (actressId.isNotEmpty) 'actress': actressId,
+        'page': '${page.clamp(1, 500)}',
+      });
+      if (_disposed || !await _isActiveServerTx()) {
+        throw const PeachFailure('服务器已切换，在线作品加载已取消');
+      }
+      return OnlineCatalogPage.fromJson(data);
+    } on PeachFailure catch (error) {
+      throw _mapOnlineCatalogFailure(error);
+    }
+  }
+
+  Future<JavWorkDetail> javDetail(String code, {bool refresh = false}) async {
+    final clean = code.trim();
+    if (clean.isEmpty) {
+      throw const PeachFailure('缺少作品番号');
+    }
+    if (_disposed || !await _isActiveServerTx()) {
+      throw const PeachFailure('服务器已切换，作品详情加载已取消');
+    }
+    try {
+      final data = await api.json('/api/jav/detail', {
+        'code': clean,
+        'part': 'metadata',
+        if (refresh) 'refresh': '1',
+      });
+      if (_disposed || !await _isActiveServerTx()) {
+        throw const PeachFailure('服务器已切换，作品详情加载已取消');
+      }
+      return JavWorkDetail.fromJson(data, fallbackCode: clean);
+    } on PeachFailure catch (error) {
+      throw _mapJavDetailFailure(error);
+    }
+  }
+
+  Future<JavPreviewResult> javPreview(String code) async {
+    final clean = code.trim();
+    if (clean.isEmpty) {
+      return const JavPreviewResult(state: 'missing', message: '缺少作品番号');
+    }
+    if (_disposed || !await _isActiveServerTx()) {
+      throw const PeachFailure('服务器已切换，预告查询已取消');
+    }
+    try {
+      final data = await api.json('/api/jav/detail', {
+        'code': clean,
+        'part': 'preview',
+      });
+      if (_disposed || !await _isActiveServerTx()) {
+        throw const PeachFailure('服务器已切换，预告查询已取消');
+      }
+      return JavPreviewResult.fromJson(data);
+    } on PeachFailure catch (error) {
+      if (error.status == 404) {
+        final msg = !_isGenericNotFoundMessage(error.message)
+            ? error.message
+            : '当前作品暂无预告片，或服务端未开启预告接口';
+        return JavPreviewResult(state: 'unavailable', message: msg);
+      }
+      rethrow;
+    }
+  }
+
+  /// 按规范化番号（忽略大小写与首尾空白）批量查询本机缓存中已入库的馆藏资产 ID。
+  Future<Map<String, int>> libraryAssetIdsByCodes(
+    Iterable<String> codes,
+  ) async {
+    final normalized = {
+      for (final code in codes)
+        if (normalizeWorkCode(code).isNotEmpty) normalizeWorkCode(code),
+    };
+    if (normalized.isEmpty || _disposed || !await _isActiveServerTx()) {
+      return const {};
+    }
+    final list = normalized.toList();
+    final marks = List.filled(list.length, '?').join(',');
+    final rows = await db
+        .customSelect(
+          'SELECT asset_id, code FROM library_cache WHERE UPPER(TRIM(code)) IN ($marks)',
+          variables: [for (final c in list) Variable(c)],
+        )
+        .get();
+    final result = <String, int>{};
+    for (final row in rows) {
+      final key = normalizeWorkCode(row.readNullable<String>('code') ?? '');
+      if (key.isNotEmpty) {
+        result.putIfAbsent(key, () => row.read<int>('asset_id'));
+      }
+    }
+    return result;
+  }
+
+  /// 查询单部作品是否已入库（默认优先本机缓存；显式刷新时跳过缓存直查只读 `/api/items` 精确核对番号）。
+  Future<int?> findLibraryAssetIdByCode(
+    String code, {
+    bool bypassCache = false,
+  }) async {
+    final norm = normalizeWorkCode(code);
+    if (norm.isEmpty || _disposed || !await _isActiveServerTx()) return null;
+    if (!bypassCache) {
+      final cached = await libraryAssetIdsByCodes([norm]);
+      if (cached.containsKey(norm)) return cached[norm];
+    }
+    try {
+      final data = await api.json('/api/items', {
+        'q': code.trim(),
+        'limit': '30',
+        'offset': '0',
+      });
+      if (_disposed || !await _isActiveServerTx()) return null;
+      for (final row in objects(data['items'])) {
+        final asset = Asset.fromJson(row);
+        if (asset.code != null && normalizeWorkCode(asset.code!) == norm) {
+          return asset.id;
+        }
+      }
+    } catch (_) {
+      // Best-effort lookup; offline or unavailable server stays null.
+    }
+    return null;
   }
 
   Future<({List<OnlineSubtitleHit> results, bool more, String source})>
@@ -1826,17 +2616,37 @@ class Repository {
     return {for (final row in rows) row.read<String>('work_key')};
   }
 
-  Future<bool> saved(String kind, String key) async =>
-      await db
-          .customSelect(
-            'SELECT 1 FROM saved_works WHERE kind=? AND work_key=?',
-            variables: [Variable(kind), Variable(key)],
-          )
-          .getSingleOrNull() !=
-      null;
+  Future<List<String>> _matchingWantKeys(String key) async {
+    final norm = normalizeWorkCode(key);
+    if (norm.isEmpty) return const [];
+    final rows = await db
+        .customSelect(
+          'SELECT work_key FROM saved_works WHERE kind=?',
+          variables: [const Variable('want')],
+        )
+        .get();
+    return [
+      for (final row in rows)
+        if (normalizeWorkCode(row.read<String>('work_key')) == norm)
+          row.read<String>('work_key'),
+    ];
+  }
+
+  Future<bool> saved(String kind, String key) async {
+    if (kind == 'want') {
+      return (await _matchingWantKeys(key)).isNotEmpty;
+    }
+    return await db
+            .customSelect(
+              'SELECT 1 FROM saved_works WHERE kind=? AND work_key=?',
+              variables: [Variable(kind), Variable(key)],
+            )
+            .getSingleOrNull() !=
+        null;
+  }
 
   String _outboxKey(String kind, String key) =>
-      kind == 'want' ? key.trim().toUpperCase() : key.trim();
+      kind == 'want' ? normalizeWorkCode(key) : key.trim();
 
   Future<bool> toggleSaved(
     String kind,
@@ -1853,23 +2663,40 @@ class Repository {
     var written = false;
     final added = await db.transaction(() async {
       if (!await _isActiveServerTx()) return false;
-      final exists = await saved(kind, key);
+      final wantMatches = kind == 'want'
+          ? await _matchingWantKeys(key)
+          : const <String>[];
+      final exists = kind == 'want'
+          ? wantMatches.isNotEmpty
+          : await saved(kind, key);
       if (exists) {
-        await db.customStatement(
-          'DELETE FROM saved_works WHERE kind=? AND work_key=?',
-          [kind, key],
-        );
+        if (kind == 'want') {
+          for (final matched in wantMatches) {
+            await db.customStatement(
+              'DELETE FROM saved_works WHERE kind=? AND work_key=?',
+              [kind, matched],
+            );
+          }
+        } else {
+          await db.customStatement(
+            'DELETE FROM saved_works WHERE kind=? AND work_key=?',
+            [kind, key],
+          );
+        }
       } else {
+        final storedKey = kind == 'want' && entityKey.isNotEmpty
+            ? entityKey
+            : key;
         await db.customStatement(
           'INSERT OR REPLACE INTO saved_works VALUES (?,?,?)',
-          [kind, key, title],
+          [kind, storedKey, title],
         );
       }
       final nextSaved = !exists;
       if (syncOn && entityKey.isNotEmpty) {
         await _upsertOutbox(kind, entityKey, {
           'saved': nextSaved,
-          'code': key.trim(),
+          'code': kind == 'want' ? entityKey : key.trim(),
         }, now);
       }
       written = true;
@@ -1897,14 +2724,24 @@ class Repository {
     var written = false;
     await db.transaction(() async {
       if (!await _isActiveServerTx()) return;
-      await db.customStatement(
-        'DELETE FROM saved_works WHERE kind=? AND work_key=?',
-        [kind, key],
-      );
+      if (kind == 'want') {
+        final matches = await _matchingWantKeys(key);
+        for (final matched in matches) {
+          await db.customStatement(
+            'DELETE FROM saved_works WHERE kind=? AND work_key=?',
+            [kind, matched],
+          );
+        }
+      } else {
+        await db.customStatement(
+          'DELETE FROM saved_works WHERE kind=? AND work_key=?',
+          [kind, key],
+        );
+      }
       if (syncOn && entityKey.isNotEmpty) {
         await _upsertOutbox(kind, entityKey, {
           'saved': false,
-          'code': key.trim(),
+          'code': kind == 'want' ? entityKey : key.trim(),
         }, now);
       }
       written = true;
@@ -2373,28 +3210,139 @@ class Repository {
         (integer(payload['position_ms']) ?? 0) <= 0;
   }
 
-  Future<_WriteOutcome> _ensureServerWatched(
+  Future<_WriteOutcome> _ensureServerLiked(
     int id,
-    bool targetWatched, {
+    bool liked, {
+    required int epoch,
+  }) =>
+      _postOutcome('/api/preference', {'id': id, 'liked': liked}, epoch: epoch);
+
+  Future<_WriteOutcome> _ensureServerFeedback(
+    int id,
+    Json payload, {
     required int epoch,
   }) async {
     if (!_canWrite(epoch)) return _WriteOutcome.cancelled;
+    final rawTarget = string(payload['feedback']);
+    final target =
+        (rawTarget == 'seen' || rawTarget == 'dislike' || rawTarget == 'none')
+        ? rawTarget
+        : (flag(payload['watched']) ? 'seen' : 'none');
     try {
       final data = await api.json('/api/item', {'id': '$id'});
       if (!_canWrite(epoch)) return _WriteOutcome.cancelled;
-      final feedback = string(data['feedback']);
-      final serverSeen = feedback == 'seen';
-      if (serverSeen == targetWatched ||
-          (!targetWatched && feedback == 'dislike')) {
-        return _WriteOutcome.ok;
+      final current = string(data['feedback']);
+      if (target == 'seen') {
+        if (current == 'seen') return _WriteOutcome.ok;
+        return await _postOutcome('/api/feedback', {
+          'id': id,
+          'kind': 'seen',
+        }, epoch: epoch);
       }
-      return await _postOutcome('/api/feedback', {
-        'id': id,
-        'kind': 'seen',
-      }, epoch: epoch);
+      if (target == 'dislike') {
+        if (current == 'dislike') return _WriteOutcome.ok;
+        return await _postOutcome('/api/feedback', {
+          'id': id,
+          'kind': 'dislike',
+        }, epoch: epoch);
+      }
+      // target == 'none': 仅清除当前服务端上的 seen 或 dislike。
+      if (current == 'seen' || current == 'dislike') {
+        return await _postOutcome('/api/feedback', {
+          'id': id,
+          'kind': current,
+        }, epoch: epoch);
+      }
+      return _WriteOutcome.ok;
     } catch (_) {
       return _canWrite(epoch) ? _WriteOutcome.failed : _WriteOutcome.cancelled;
     }
+  }
+
+  Future<_WriteOutcome> _ensureServerRating(
+    int id,
+    int value, {
+    required int epoch,
+  }) => _postOutcome('/api/feedback', {
+    'id': id,
+    'kind': 'rate',
+    'value': value.clamp(0, 100),
+  }, epoch: epoch);
+
+  Future<_WriteOutcome> _ensureServerSubtitleMemory(
+    int id,
+    Json payload, {
+    required int epoch,
+  }) async {
+    if (!_canWrite(epoch)) return _WriteOutcome.cancelled;
+    final body = <String, dynamic>{
+      if (payload.containsKey('selected')) 'selected': payload['selected'],
+      if (payload.containsKey('track') && payload['track'] is Map)
+        'track': payload['track'],
+      if (payload.containsKey('subtitle_offsets') &&
+          payload['subtitle_offsets'] is Map)
+        'subtitle_offsets': payload['subtitle_offsets'],
+    };
+    if (body.isEmpty) return _WriteOutcome.ok;
+    final (outcome, _) = await _putJsonOutcome(
+      '/api/subtitles/memory',
+      body,
+      params: {'video': 'item:$id'},
+      epoch: epoch,
+    );
+    if (outcome == _WriteOutcome.ok ||
+        outcome == _WriteOutcome.readOnly ||
+        outcome == _WriteOutcome.cancelled) {
+      return outcome;
+    }
+    // 若合并载荷包含选轨/VTT 与偏移且提交失败，尝试独立提交偏移避免连带丢失。
+    if (body.containsKey('subtitle_offsets') &&
+        (body.containsKey('selected') || body.containsKey('track'))) {
+      final (offsetOutcome, _) = await _putJsonOutcome(
+        '/api/subtitles/memory',
+        {'subtitle_offsets': body['subtitle_offsets']},
+        params: {'video': 'item:$id'},
+        epoch: epoch,
+      );
+      if (offsetOutcome == _WriteOutcome.readOnly ||
+          offsetOutcome == _WriteOutcome.cancelled) {
+        return offsetOutcome;
+      }
+      if (offsetOutcome == _WriteOutcome.ok) {
+        // 仅移除本次已成功发送且值未变化的偏移项，保留在途期间新入队的偏移与未成功的选轨项。
+        final sentOffsets = Map<String, dynamic>.from(
+          body['subtitle_offsets'] as Map,
+        );
+        await db.transaction(() async {
+          if (!await _isActiveServerTx()) return;
+          final latest = await _readOutbox('subtitle', '$id');
+          if (latest == null) return;
+          final remaining = <String, dynamic>{
+            if (latest.payload.containsKey('selected'))
+              'selected': latest.payload['selected'],
+            if (latest.payload.containsKey('track'))
+              'track': latest.payload['track'],
+          };
+          if (latest.payload['subtitle_offsets'] is Map) {
+            final latestOffsets = Map<String, dynamic>.from(
+              latest.payload['subtitle_offsets'] as Map,
+            );
+            for (final entry in sentOffsets.entries) {
+              if (latestOffsets[entry.key] == entry.value) {
+                latestOffsets.remove(entry.key);
+              }
+            }
+            if (latestOffsets.isNotEmpty) {
+              remaining['subtitle_offsets'] = latestOffsets;
+            }
+          }
+          if (remaining.isNotEmpty) {
+            await _upsertOutbox('subtitle', '$id', remaining, latest.updatedAt);
+          }
+        });
+      }
+    }
+    return outcome;
   }
 
   Future<_WriteOutcome> _ensureServerLater(
@@ -2544,7 +3492,11 @@ class Repository {
     // 在入队前固定 epoch：既避免回填重发后、下一轮循环重新读取到新 epoch，
     // 也避免在 _serialized 排队等待期间「关闭再开启同步」切换 epoch 后被旧调用体读走。
     final epoch = requiredEpoch ?? _syncEpoch;
-    return _serialized('$domain:$entityKey', () async {
+    // 旧 dislike 队列行与 watched 共用同一串行锁，防止与新反馈操作乱序交错。
+    final lockKey = domain == 'dislike'
+        ? 'watched:$entityKey'
+        : '$domain:$entityKey';
+    return _serialized(lockKey, () async {
       for (var attempt = 0; attempt < 3; attempt++) {
         if (!await isSyncEnabled()) return _WriteOutcome.cancelled;
         if (!_canWrite(epoch)) return _WriteOutcome.cancelled;
@@ -3511,8 +4463,7 @@ class Repository {
               final latestAmbBaseSeeks = integer(
                 latest.payload['ambiguous_base_seeks'],
               );
-              final stagedMatches =
-                  stagedDelta == 0 && stagedSeeks == 0
+              final stagedMatches = stagedDelta == 0 && stagedSeeks == 0
                   ? (latestAmbD == 0 && latestAmbS == 0)
                   : (latestAmbD == stagedDelta &&
                         latestAmbS == stagedSeeks &&
@@ -3617,11 +4568,7 @@ class Repository {
           final id = int.tryParse(entityKey);
           outcome = id == null
               ? _WriteOutcome.ok
-              : await _ensureServerWatched(
-                  id,
-                  flag(payload['watched']),
-                  epoch: epoch,
-                );
+              : await _ensureServerFeedback(id, payload, epoch: epoch);
         } else if (domain == 'later') {
           final id = int.tryParse(entityKey);
           outcome = id == null
@@ -3641,6 +4588,37 @@ class Repository {
             flag(payload['saved']),
             epoch: epoch,
           );
+        } else if (domain == 'like') {
+          final id = int.tryParse(entityKey);
+          outcome = id == null
+              ? _WriteOutcome.ok
+              : await _ensureServerLiked(
+                  id,
+                  flag(payload['liked']),
+                  epoch: epoch,
+                );
+        } else if (domain == 'dislike') {
+          // 兼容旧队列行：统一走 _ensureServerFeedback。
+          final id = int.tryParse(entityKey);
+          outcome = id == null
+              ? _WriteOutcome.ok
+              : await _ensureServerFeedback(id, {
+                  'feedback': flag(payload['disliked']) ? 'dislike' : 'none',
+                }, epoch: epoch);
+        } else if (domain == 'rate') {
+          final id = int.tryParse(entityKey);
+          outcome = id == null
+              ? _WriteOutcome.ok
+              : await _ensureServerRating(
+                  id,
+                  integer(payload['value']) ?? 0,
+                  epoch: epoch,
+                );
+        } else if (domain == 'subtitle') {
+          final id = int.tryParse(entityKey);
+          outcome = id == null
+              ? _WriteOutcome.ok
+              : await _ensureServerSubtitleMemory(id, payload, epoch: epoch);
         } else {
           outcome = _WriteOutcome.ok;
         }
@@ -3671,6 +4649,7 @@ class Repository {
     await db.transaction(() async {
       if (!await _isActiveServerTx()) return;
       final pendingWatched = await _pendingOutboxKeys('watched');
+      final pendingDislike = await _pendingOutboxKeys('dislike');
       final existingRows = await db
           .customSelect(
             'SELECT asset_id FROM playback_progress WHERE finished=1',
@@ -3682,6 +4661,7 @@ class Repository {
       for (final entry in candidates.entries) {
         final key = '${entry.key}';
         if (pendingWatched.contains(key) ||
+            pendingDislike.contains(key) ||
             _mutatedSince('watched', key, startRev)) {
           continue;
         }
@@ -3695,6 +4675,10 @@ class Repository {
             finished = 1
           ''',
           [entry.key, entry.value, db.now],
+        );
+        await db.customStatement(
+          'UPDATE asset_feedback SET disliked=0, updated_at=? WHERE server_key=? AND asset_id=? AND disliked=1',
+          [db.now, _serverKey, entry.key],
         );
       }
     });
@@ -3840,9 +4824,14 @@ class Repository {
           }
         }
       }
-      if (data.containsKey('feedback') &&
+      final freshFeedbackSeq = fetchSeq >= (_appliedRemoteFeedbackSeq[id] ?? 0);
+      final acceptFeedback =
+          freshFeedbackSeq &&
+          data.containsKey('feedback') &&
           !_mutatedSince('watched', key, startRev) &&
-          await _readOutbox('watched', key) == null) {
+          await _readOutbox('watched', key) == null &&
+          await _readOutbox('dislike', key) == null;
+      if (acceptFeedback) {
         final remoteSeen = string(data['feedback']) == 'seen';
         final row = await db
             .customSelect(
@@ -3881,6 +4870,61 @@ class Repository {
             ['later', key],
           );
           savedChanged = true;
+        }
+      }
+      final acceptLike =
+          freshFeedbackSeq &&
+          data.containsKey('liked') &&
+          !_mutatedSince('like', key, startRev) &&
+          await _readOutbox('like', key) == null;
+      final acceptDislike = acceptFeedback;
+      final acceptRate =
+          freshFeedbackSeq &&
+          data.containsKey('rating') &&
+          !_mutatedSince('rate', key, startRev) &&
+          await _readOutbox('rate', key) == null;
+      if (acceptLike || acceptDislike || acceptRate) {
+        _appliedRemoteFeedbackSeq[id] = fetchSeq;
+        final existing = await db
+            .customSelect(
+              'SELECT liked, disliked, rating FROM asset_feedback WHERE server_key=? AND asset_id=?',
+              variables: [Variable(_serverKey), Variable(id)],
+            )
+            .getSingleOrNull();
+        final curLiked = existing?.read<int>('liked') == 1;
+        final curDisliked = existing?.read<int>('disliked') == 1;
+        final curRating = existing?.read<int>('rating') ?? 0;
+        final nextLiked = acceptLike ? flag(data['liked']) : curLiked;
+        final nextDisliked = acceptDislike
+            ? string(data['feedback']).trim() == 'dislike'
+            : curDisliked;
+        final nextRating = acceptRate
+            ? (integer(data['rating']) ?? 0).clamp(0, 100)
+            : curRating;
+        if (existing != null || nextLiked || nextDisliked || nextRating > 0) {
+          if (nextLiked != curLiked ||
+              nextDisliked != curDisliked ||
+              nextRating != curRating) {
+            await db.customStatement(
+              '''
+              INSERT INTO asset_feedback (server_key, asset_id, liked, disliked, rating, updated_at)
+              VALUES (?,?,?,?,?,?)
+              ON CONFLICT(server_key, asset_id) DO UPDATE SET
+                liked = excluded.liked,
+                disliked = excluded.disliked,
+                rating = excluded.rating,
+                updated_at = excluded.updated_at
+              ''',
+              [
+                _serverKey,
+                id,
+                nextLiked ? 1 : 0,
+                nextDisliked ? 1 : 0,
+                nextRating,
+                db.now,
+              ],
+            );
+          }
         }
       }
     });
@@ -4159,6 +5203,11 @@ class Repository {
               final id = int.tryParse(entityKey);
               if (id != null) flushedClimaxIds.add(id);
               pushedClimax++;
+            case 'like':
+            case 'dislike':
+            case 'rate':
+            case 'subtitle':
+              pushedWatched++;
           }
         } else if (outcome == _WriteOutcome.failed ||
             outcome == _WriteOutcome.pending) {
@@ -4330,6 +5379,7 @@ class Repository {
       await db.transaction(() async {
         if (!await _isActiveServerTx() || !_canWrite(epoch)) return;
         final pendingWatched = await _pendingOutboxKeys('watched');
+        final pendingDislike = await _pendingOutboxKeys('dislike');
         final existingRows = await db
             .customSelect(
               'SELECT asset_id, updated_at FROM playback_progress WHERE finished=1',
@@ -4346,6 +5396,7 @@ class Repository {
           remoteSeenIds.add(id);
           final key = '$id';
           if (pendingWatched.contains(key) ||
+              pendingDislike.contains(key) ||
               _mutatedSince('watched', key, watchedStartRev)) {
             continue;
           }
@@ -4362,6 +5413,10 @@ class Repository {
             );
             pulledWatched++;
           }
+          await db.customStatement(
+            'UPDATE asset_feedback SET disliked=0, updated_at=? WHERE server_key=? AND asset_id=? AND disliked=1',
+            [db.now, _serverKey, id],
+          );
         }
         if (hadSyncedBefore &&
             !_serverReadOnly &&
@@ -4399,7 +5454,10 @@ class Repository {
               return _WriteOutcome.pending;
             }
             if (!await isWatched(id)) return _WriteOutcome.cancelled;
-            return _ensureServerWatched(id, true, epoch: epoch);
+            return _ensureServerFeedback(id, const {
+              'watched': true,
+              'feedback': 'seen',
+            }, epoch: epoch);
           });
           if (outcome == _WriteOutcome.ok) {
             pushedWatched++;
