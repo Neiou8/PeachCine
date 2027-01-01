@@ -108,7 +108,7 @@ class _SetupState extends ConsumerState<SetupPage> {
                     ),
                     const SizedBox(height: 6),
                     Text(
-                      '填写家庭局域网或 VPN 内的私有 IPv4 地址，直连你的 Peach 媒体库',
+                      '支持局域网/VPN 私有 IPv4（HTTP）或反代域名（HTTPS）直连你的 Peach 媒体库',
                       textAlign: TextAlign.center,
                       style: Theme.of(context).textTheme.bodySmall,
                     ),
@@ -138,7 +138,8 @@ class _SetupState extends ConsumerState<SetupPage> {
                           }),
                           decoration: const InputDecoration(
                             labelText: '服务器地址',
-                            hintText: '192.168.0.2:8900',
+                            hintText:
+                                '192.168.0.2:8900 或 https://peach.example.com',
                             prefixIcon: Icon(Icons.dns_outlined),
                           ),
                         ),
@@ -257,12 +258,15 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     'theme',
     'peach_sync',
     'last_sync_at',
+    'alt_server_url',
+    'sync_readonly_paused',
   ];
 
   String? _appVersion;
   String? _buildNumber;
   bool _loadingAppVersion = true;
   bool syncing = false;
+  bool _switchingEndpoint = false;
   final Set<String> _busyKeys = {};
   Map<String, String?>? _settings;
   int _cacheBytes = 0;
@@ -357,6 +361,160 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         onOpenBrowser: () => _openExternalUrl(release.htmlUrl),
       ),
     );
+  }
+
+  Future<void> _editAlternateServer(String currentAlt) async {
+    final addrController = TextEditingController(text: currentAlt);
+    final tokenController = TextEditingController();
+    var hasSavedToken = false;
+    if (currentAlt.isNotEmpty) {
+      try {
+        hasSavedToken = await ref
+            .read(connectionProvider.notifier)
+            .hasAlternateToken(ServerAddress.parse(currentAlt));
+      } catch (_) {}
+    }
+    if (!mounted) {
+      addrController.dispose();
+      tokenController.dispose();
+      return;
+    }
+    String? err;
+    var saving = false;
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('备用地址（内外网切换）'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '为备用地址单独填写访问 Token（绝不复用当前连接凭据），切换后会默认暂停同步。留空地址并保存可清除。',
+                style: Theme.of(ctx).textTheme.bodySmall,
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: addrController,
+                enabled: !saving,
+                keyboardType: TextInputType.url,
+                decoration: InputDecoration(
+                  labelText: '备用服务器地址',
+                  hintText: 'https://peach.example.com 或 192.168.0.2:8900',
+                  errorText: err,
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: tokenController,
+                enabled: !saving,
+                obscureText: true,
+                autocorrect: false,
+                enableSuggestions: false,
+                decoration: InputDecoration(
+                  labelText: '备用地址 Token',
+                  hintText: hasSavedToken
+                      ? '已保存，留空则沿用已存 Token'
+                      : '输入备用地址的访问 Token',
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: saving ? null : () => Navigator.of(ctx).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: saving
+                  ? null
+                  : () async {
+                      final raw = addrController.text.trim();
+                      final altToken = tokenController.text.trim();
+                      setDialogState(() {
+                        saving = true;
+                        err = null;
+                      });
+                      try {
+                        final parsed = raw.isEmpty
+                            ? null
+                            : ServerAddress.parse(raw);
+                        await ref
+                            .read(connectionProvider.notifier)
+                            .saveAlternateServer(parsed, token: altToken);
+                        if (ctx.mounted) Navigator.of(ctx).pop(true);
+                      } catch (error) {
+                        setDialogState(() {
+                          saving = false;
+                          err = error is FormatException
+                              ? error.message
+                              : errorText(error);
+                        });
+                      }
+                    },
+              child: Text(saving ? '验证中…' : '保存'),
+            ),
+          ],
+        ),
+      ),
+    );
+    addrController.dispose();
+    tokenController.dispose();
+    if (saved == true && mounted) {
+      await _reload();
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('已更新备用地址')));
+      }
+    }
+  }
+
+  Future<void> _switchToAlternateServer() async {
+    if (_switchingEndpoint) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('切换到备用地址？'),
+        content: const Text(
+          '切换后将使用备用地址的独立凭据连接，并暂停观影同步、清空当前连接的本机缓存、播放记录与待同步队列。确定切换吗？',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('确认切换'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _switchingEndpoint = true);
+    try {
+      final switched = await ref
+          .read(connectionProvider.notifier)
+          .switchToAlternateServer();
+      if (!mounted) return;
+      await _reload();
+      _loadServerVersion();
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('已切换到 ${switched.display}')));
+      }
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(errorText(error))));
+      }
+    } finally {
+      if (mounted) setState(() => _switchingEndpoint = false);
+    }
   }
 
   Future<void> _loadServerVersion() async {
@@ -556,12 +714,66 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               _SettingsGroup(
                 title: '连接与播放',
                 children: [
-                  ListTile(
-                    leading: const Icon(Icons.dns_outlined),
-                    title: const Text('服务器与 Token'),
-                    subtitle: Text(ref.watch(repoProvider).api.server.display),
-                    trailing: const Icon(Icons.chevron_right_rounded),
-                    onTap: () => context.push('/server'),
+                  Builder(
+                    builder: (context) {
+                      final server = ref.watch(repoProvider).api.server;
+                      final modeLabel = server.isHttps
+                          ? 'HTTPS 加密'
+                          : 'HTTP 局域网';
+                      return ListTile(
+                        leading: Icon(
+                          server.isHttps
+                              ? Icons.lock_outline_rounded
+                              : Icons.dns_outlined,
+                        ),
+                        title: const Text('服务器与 Token'),
+                        subtitle: Text('$modeLabel · ${server.display}'),
+                        trailing: const Icon(Icons.chevron_right_rounded),
+                        onTap: () => context.push('/server'),
+                      );
+                    },
+                  ),
+                  const Divider(indent: 52),
+                  Builder(
+                    builder: (context) {
+                      final altRaw = (settings['alt_server_url'] ?? '').trim();
+                      ServerAddress? altAddr;
+                      if (altRaw.isNotEmpty) {
+                        try {
+                          altAddr = ServerAddress.parse(altRaw);
+                        } catch (_) {}
+                      }
+                      return ListTile(
+                        leading: const Icon(Icons.swap_horiz_rounded),
+                        title: const Text('备用地址（内外网切换）'),
+                        subtitle: Text(
+                          altAddr == null
+                              ? '未配置，可添加外网 HTTPS 或局域网备用入口'
+                              : '${altAddr.isHttps ? 'HTTPS' : 'HTTP'} · ${altAddr.display}',
+                        ),
+                        trailing: altAddr == null
+                            ? const Icon(Icons.chevron_right_rounded)
+                            : FilledButton.tonal(
+                                onPressed: _switchingEndpoint
+                                    ? null
+                                    : _switchToAlternateServer,
+                                child: _switchingEndpoint
+                                    ? const SizedBox(
+                                        width: 16,
+                                        height: 16,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                        ),
+                                      )
+                                    : const Text('切换'),
+                              ),
+                        onTap: _switchingEndpoint
+                            ? null
+                            : () => _editAlternateServer(
+                                altAddr?.display ?? altRaw,
+                              ),
+                      );
+                    },
                   ),
                   const Divider(indent: 52),
                   ListTile(
@@ -797,7 +1009,12 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                           )
                         : const Icon(Icons.cloud_sync_outlined),
                     title: const Text('立即双向同步'),
-                    subtitle: Text(_formatSyncTime(settings['last_sync_at'])),
+                    subtitle: Text(
+                      (settings['sync_readonly_paused'] == 'true' ||
+                              ref.watch(repoProvider).serverReadOnly)
+                          ? '服务端只读已暂停自动写入 · 点击重试恢复'
+                          : _formatSyncTime(settings['last_sync_at']),
+                    ),
                     enabled: !syncing && settings['peach_sync'] == 'true',
                     trailing: const Icon(Icons.chevron_right_rounded),
                     onTap: () async {

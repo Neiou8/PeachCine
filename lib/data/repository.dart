@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
@@ -33,9 +34,17 @@ class PeachFailure implements Exception {
   String toString() => message;
 }
 
+bool _isTlsCertificateError(DioException error) {
+  if (error.type == DioExceptionType.badCertificate) return true;
+  final inner = error.error;
+  return inner is HandshakeException || inner is TlsException;
+}
+
+const _tlsCertificateMessage = 'HTTPS 证书校验失败，请确认反代已配置受信任证书与完整证书链';
+
 bool _isProvenPreSendFailure(DioException error) {
   if (error.type == DioExceptionType.connectionTimeout ||
-      error.type == DioExceptionType.badCertificate) {
+      _isTlsCertificateError(error)) {
     return true;
   }
   if (error.type == DioExceptionType.connectionError &&
@@ -87,7 +96,7 @@ String? _extractErrorCode(Object? data) {
 }
 
 class PeachApi {
-  PeachApi(this.server, String token)
+  PeachApi(this.server, String token, {this.connectionId})
     : _dio = Dio(
         BaseOptions(
           followRedirects: false,
@@ -130,6 +139,7 @@ class PeachApi {
     playbackHeaders = Map.unmodifiable({'X-Token': token});
   }
   final ServerAddress server;
+  final String? connectionId;
   final Dio _dio;
   late final Map<String, String> playbackHeaders;
 
@@ -151,6 +161,9 @@ class PeachApi {
         options: Options(responseType: type),
       )).data;
     } on DioException catch (error) {
+      if (_isTlsCertificateError(error)) {
+        throw const PeachFailure(_tlsCertificateMessage, offline: true);
+      }
       final status = error.response?.statusCode;
       final code = _extractErrorCode(error.response?.data);
       throw switch (status) {
@@ -166,6 +179,73 @@ class PeachApi {
         ),
       };
     }
+  }
+
+  /// 流式读取受字节上限约束的文本响应，防止无 Content-Length 的超大分块响应撑爆内存。
+  Future<String?> readBoundedText(
+    String path, {
+    Map<String, dynamic> params = const {},
+    required int maxBytes,
+    required String overflowMessage,
+  }) async {
+    final raw = await read<Object>(
+      path,
+      params: params,
+      type: ResponseType.stream,
+    );
+    if (raw == null) return null;
+    if (raw is String) {
+      if (utf8.encode(raw).length > maxBytes) {
+        throw PeachFailure(overflowMessage);
+      }
+      return raw;
+    }
+    if (raw is ResponseBody) {
+      final headerLen = int.tryParse(
+        raw.headers[HttpHeaders.contentLengthHeader]?.first ?? '',
+      );
+      if (headerLen != null && headerLen > maxBytes) {
+        unawaited(raw.stream.listen((_) {}).cancel());
+        throw PeachFailure(overflowMessage);
+      }
+      final buffer = BytesBuilder(copy: false);
+      final completer = Completer<String>();
+      var total = 0;
+      late final StreamSubscription<Uint8List> sub;
+      sub = raw.stream.listen(
+        (chunk) {
+          total += chunk.length;
+          if (total > maxBytes) {
+            unawaited(sub.cancel());
+            if (!completer.isCompleted) {
+              completer.completeError(PeachFailure(overflowMessage));
+            }
+            return;
+          }
+          buffer.add(chunk);
+        },
+        onError: (Object error, StackTrace stack) {
+          if (!completer.isCompleted) {
+            completer.completeError(
+              error is PeachFailure
+                  ? error
+                  : const PeachFailure(offlineMessage, offline: true),
+              stack,
+            );
+          }
+        },
+        onDone: () {
+          if (!completer.isCompleted) {
+            completer.complete(
+              utf8.decode(buffer.takeBytes(), allowMalformed: true),
+            );
+          }
+        },
+        cancelOnError: true,
+      );
+      return completer.future;
+    }
+    return '$raw';
   }
 
   static const _allowedPostPaths = {
@@ -409,6 +489,13 @@ class PeachApi {
       if (error.type == DioExceptionType.cancel) {
         throw const PeachFailure('Peach 同步已取消', uncertain: true);
       }
+      if (_isTlsCertificateError(error)) {
+        throw const PeachFailure(
+          _tlsCertificateMessage,
+          offline: true,
+          uncertain: false,
+        );
+      }
       final status = error.response?.statusCode;
       if (status == null) {
         throw PeachFailure(
@@ -483,26 +570,193 @@ final repoProvider = Provider<Repository>((ref) {
 
 class Connection extends AsyncNotifier<PeachApi?> {
   static const _storage = FlutterSecureStorage();
+  static const altServerSettingKey = 'alt_server_url';
+  static const activeTokenKeySetting = 'active_token_key';
   PeachDatabase get _db => ref.read(dbProvider);
   PeachApi? _current;
+  Future<void> _opChain = Future<void>.value();
+  int _connectionGen = 0;
+  int _tokenSeq = 0;
 
-  String _key(ServerAddress address) =>
+  String _legacyKey(ServerAddress address) =>
       'app.peachcine.android.token.${address.display}';
+
+  String _altTokenKey(ServerAddress address) =>
+      'app.peachcine.android.alt_token.${address.display}';
+
+  String _versionedTokenKey(ServerAddress address) =>
+      'app.peachcine.android.token.${address.display}.${_db.now}.${++_tokenSeq}';
+
+  Future<T> _serialized<T>(Future<T> Function() action) {
+    final completer = Completer<T>();
+    _opChain = _opChain.catchError((Object _) {}).then((_) async {
+      try {
+        completer.complete(await action());
+      } catch (error, stack) {
+        completer.completeError(error, stack);
+      }
+    });
+    return completer.future;
+  }
+
+  Future<void> _wipeLocalUserStateTx() async {
+    await _db.clearCache();
+    for (final table in [
+      'playback_progress',
+      'play_history',
+      'play_titles',
+      'saved_works',
+      'search_history',
+      'sync_outbox',
+      'asset_climax',
+      'asset_watch_stats',
+      'asset_feedback',
+      'subtitle_cache',
+    ]) {
+      await _db.customStatement('DELETE FROM $table');
+    }
+    await _db.customStatement(
+      "DELETE FROM settings WHERE key IN ('last_sync_at','sync_readonly_paused') OR key LIKE 'peach_watch_stats_cache%' OR key LIKE 'subtitle.%' OR key LIKE 'subtitle_offset.%'",
+    );
+    await _db.setSetting('peach_sync', 'false');
+  }
 
   @override
   Future<PeachApi?> build() async {
     ref.onDispose(() => _current?.close());
     final row = await _db
-        .customSelect('SELECT host, port FROM server_config WHERE id=1')
+        .customSelect('SELECT host, port, scheme FROM server_config WHERE id=1')
         .getSingleOrNull();
     if (row == null) return null;
+    final rawScheme = row.read<String>('scheme').trim().toLowerCase();
     final server = ServerAddress(
       row.read<String>('host'),
       row.read<int>('port'),
+      scheme: rawScheme == 'https' ? 'https' : 'http',
     );
-    final token = await _storage.read(key: _key(server));
-    return token == null ? null : (_current = PeachApi(server, token));
+    final activeKey = (await _db.setting(activeTokenKeySetting))?.trim() ?? '';
+    String? token;
+    String? effectiveKey;
+    if (activeKey.isNotEmpty) {
+      token = await _storage.read(key: activeKey);
+      if (token != null) effectiveKey = activeKey;
+    }
+    if (token == null) {
+      token = await _storage.read(key: _legacyKey(server));
+      if (token != null && activeKey.isEmpty) effectiveKey = null;
+    }
+    return token == null
+        ? null
+        : (_current = PeachApi(server, token, connectionId: effectiveKey));
   }
+
+  Future<ServerAddress?> alternateServer() async {
+    final raw = (await _db.setting(altServerSettingKey))?.trim() ?? '';
+    if (raw.isEmpty) return null;
+    try {
+      return ServerAddress.parse(raw);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<bool> hasAlternateToken(ServerAddress alt) async {
+    final saved = await _storage.read(key: _altTokenKey(alt));
+    return saved != null && saved.isNotEmpty;
+  }
+
+  /// 配置或清除备用地址。每个源必须使用独立凭据，绝不向备用源发送当前连接的 Token。
+  Future<void> saveAlternateServer(ServerAddress? alt, {String? token}) =>
+      _serialized(() async {
+        final current = _current?.server;
+        final prevAlt = await alternateServer();
+        if (alt == null) {
+          await _db.setSetting(altServerSettingKey, '');
+          if (prevAlt != null) {
+            await _storage.delete(key: _altTokenKey(prevAlt));
+          }
+          return;
+        }
+        if (current != null && alt == current) {
+          throw const FormatException('备用地址不能与当前连接地址相同');
+        }
+        final trimmedToken = token?.trim() ?? '';
+        if (trimmedToken.isNotEmpty) {
+          await test(alt, trimmedToken);
+          await _storage.write(key: _altTokenKey(alt), value: trimmedToken);
+        } else {
+          final existing = await _storage.read(key: _altTokenKey(alt));
+          if (existing == null || existing.isEmpty) {
+            throw const FormatException('请为备用地址输入独立访问 Token');
+          }
+        }
+        await _db.setSetting(altServerSettingKey, alt.canonicalUrl);
+        if (prevAlt != null && prevAlt != alt) {
+          await _storage.delete(key: _altTokenKey(prevAlt));
+        }
+      });
+
+  /// 切换到已配置的备用地址：仅使用备用地址独立保存的 Token，切换时撤销旧写授权并隔离本地状态。
+  Future<ServerAddress> switchToAlternateServer() => _serialized(() async {
+    final previous = _current;
+    if (previous == null) {
+      throw const PeachFailure('请先连接 Peach 服务器');
+    }
+    final alt = await alternateServer();
+    if (alt == null) {
+      throw const PeachFailure('尚未配置备用地址');
+    }
+    if (alt == previous.server) {
+      throw const PeachFailure('备用地址与当前地址相同');
+    }
+    final altTokenKey = _altTokenKey(alt);
+    final altToken = await _storage.read(key: altTokenKey);
+    if (altToken == null || altToken.isEmpty) {
+      throw const PeachFailure('备用地址缺少独立 Token，请先点击该项配置');
+    }
+    final prevActiveKey =
+        (await _db.setting(activeTokenKeySetting))?.trim() ?? '';
+    final prevToken = prevActiveKey.isNotEmpty
+        ? await _storage.read(key: prevActiveKey)
+        : await _storage.read(key: _legacyKey(previous.server));
+
+    final startGen = _connectionGen;
+    await test(alt, altToken);
+    if (startGen != _connectionGen) {
+      throw const PeachFailure('连接配置已变更，请重试切换');
+    }
+
+    final newActiveKey = _versionedTokenKey(alt);
+    await _storage.write(key: newActiveKey, value: altToken);
+    if (prevToken != null && prevToken.isNotEmpty) {
+      await _storage.write(
+        key: _altTokenKey(previous.server),
+        value: prevToken,
+      );
+    }
+
+    _connectionGen++;
+    previous.writeGate = () => false;
+    await _db.transaction(() async {
+      await _db.customStatement('DELETE FROM image_cache');
+      await _wipeLocalUserStateTx();
+      await _db.customStatement(
+        'INSERT OR REPLACE INTO server_config VALUES (1,?,?,?,?)',
+        [alt.host, alt.port, alt.scheme, _db.now],
+      );
+      await _db.setSetting(activeTokenKeySetting, newActiveKey);
+      await _db.setSetting(altServerSettingKey, previous.server.canonicalUrl);
+    });
+    state = AsyncData(
+      _current = PeachApi(alt, altToken, connectionId: newActiveKey),
+    );
+    previous.close();
+    if (prevActiveKey.isNotEmpty && prevActiveKey != newActiveKey) {
+      await _storage.delete(key: prevActiveKey);
+    }
+    await _storage.delete(key: _legacyKey(previous.server));
+    return alt;
+  });
 
   Future<bool> test(ServerAddress server, String token) async {
     final api = PeachApi(server, token);
@@ -520,56 +774,77 @@ class Connection extends AsyncNotifier<PeachApi?> {
     }
   }
 
-  Future<void> save(ServerAddress server, String token) async {
+  Future<void> save(
+    ServerAddress server,
+    String token,
+  ) => _serialized(() async {
+    final startGen = _connectionGen;
     await test(server, token);
+    if (startGen != _connectionGen) {
+      throw const PeachFailure('连接配置已变更，请重试保存');
+    }
     final previous = _current;
     final config = await _db
-        .customSelect('SELECT host,port FROM server_config WHERE id=1')
+        .customSelect('SELECT host, port, scheme FROM server_config WHERE id=1')
         .getSingleOrNull();
     final old = config == null
         ? previous?.server
-        : ServerAddress(config.read<String>('host'), config.read<int>('port'));
-    final changed = old != null && old.display != server.display;
-    if (previous != null) {
-      final oldRepo = ref.read(repoProvider);
-      if (changed) {
-        oldRepo.dispose();
-      } else {
-        oldRepo.clearImageCache();
-      }
+        : ServerAddress(
+            config.read<String>('host'),
+            config.read<int>('port'),
+            scheme:
+                config.read<String>('scheme').trim().toLowerCase() == 'https'
+                ? 'https'
+                : 'http',
+          );
+    final prevActiveKey =
+        (await _db.setting(activeTokenKeySetting))?.trim() ?? '';
+    final oldToken = prevActiveKey.isNotEmpty
+        ? await _storage.read(key: prevActiveKey)
+        : (old == null ? null : await _storage.read(key: _legacyKey(old)));
+    final changed = old != null && old != server;
+    // 同地址下只要旧凭据缺失或与新凭据不同，即视为身份未确认，必须隔离旧状态与授权
+    final tokenChanged =
+        !changed && old != null && (oldToken == null || oldToken != token);
+    final prevAlt = await alternateServer();
+
+    // 先将新凭据写入独立版本化 key，由数据库事务原子激活，避免进程中途退出导致新 Token 组合旧授权/旧数据
+    final newActiveKey = _versionedTokenKey(server);
+    await _storage.write(key: newActiveKey, value: token);
+
+    _connectionGen++;
+    if (previous != null && (changed || tokenChanged)) {
+      previous.writeGate = () => false;
     }
-    await _storage.write(key: _key(server), value: token);
     await _db.transaction(() async {
       await _db.customStatement('DELETE FROM image_cache');
       if (changed) {
-        await _db.clearCache();
-        for (final table in [
-          'playback_progress',
-          'play_history',
-          'play_titles',
-          'saved_works',
-          'search_history',
-          'sync_outbox',
-          'asset_climax',
-          'asset_watch_stats',
-        ]) {
-          await _db.customStatement('DELETE FROM $table');
-        }
-        await _db.customStatement(
-          "DELETE FROM settings WHERE key='last_sync_at' OR key LIKE 'peach_watch_stats_cache%'",
-        );
+        await _wipeLocalUserStateTx();
+        await _db.setSetting(altServerSettingKey, '');
+      } else if (tokenChanged) {
+        // 同地址换 Token 且身份无法确认时，暂停同步并彻底隔离旧账号的本地用户表与队列
+        await _wipeLocalUserStateTx();
       }
       await _db.customStatement(
-        "INSERT OR REPLACE INTO server_config VALUES (1,?,?,'http',?)",
-        [server.host, server.port, _db.now],
+        'INSERT OR REPLACE INTO server_config VALUES (1,?,?,?,?)',
+        [server.host, server.port, server.scheme, _db.now],
       );
+      await _db.setSetting(activeTokenKeySetting, newActiveKey);
     });
-    state = AsyncData(_current = PeachApi(server, token));
+    state = AsyncData(
+      _current = PeachApi(server, token, connectionId: newActiveKey),
+    );
     previous?.close();
-    if (changed) {
-      await _storage.delete(key: _key(old));
+    if (prevActiveKey.isNotEmpty && prevActiveKey != newActiveKey) {
+      await _storage.delete(key: prevActiveKey);
     }
-  }
+    if (old != null) {
+      await _storage.delete(key: _legacyKey(old));
+    }
+    if (changed && prevAlt != null) {
+      await _storage.delete(key: _altTokenKey(prevAlt));
+    }
+  });
 }
 
 class CatalogPage {
@@ -640,7 +915,10 @@ class Repository {
     this.onClimaxChanged,
     this.onWatchStatsChanged,
   }) {
-    api.writeGate = () => !_disposed && (_syncEnabledCache ?? false);
+    api.writeGate = () =>
+        !_disposed &&
+        (_syncEnabledCache ?? false) &&
+        (!_serverReadOnly || _isActiveManualProbe());
   }
   final PeachApi api;
   final PeachDatabase db;
@@ -659,7 +937,19 @@ class Repository {
 
   bool _disposed = false;
   bool? _syncEnabledCache;
+  static final _manualProbeZoneKey = Object();
   bool _serverReadOnly = false;
+  bool _readOnlyProbeAllowed = false;
+  int _manualProbeGen = 0;
+
+  bool _isActiveManualProbe() {
+    if (!_readOnlyProbeAllowed) return false;
+    final token = Zone.current[_manualProbeZoneKey];
+    return token is int && token == _manualProbeGen;
+  }
+
+  bool get _writesPausedByReadOnly =>
+      _serverReadOnly && !_isActiveManualProbe();
   int _remoteWatchFetchSeq = 0;
   final Map<int, int> _appliedRemotePlaySeq = {};
   final Map<int, int> _appliedRemoteActivitySeq = {};
@@ -681,11 +971,23 @@ class Repository {
   Future<bool> _isActiveServerTx() async {
     if (_disposed) return false;
     final row = await db
-        .customSelect('SELECT host, port FROM server_config WHERE id=1')
+        .customSelect('SELECT host, port, scheme FROM server_config WHERE id=1')
         .getSingleOrNull();
     if (row == null) return true;
-    return row.read<String>('host') == api.server.host &&
-        row.read<int>('port') == api.server.port;
+    final rowScheme = row.read<String>('scheme').trim().toLowerCase();
+    final normScheme = rowScheme == 'https' ? 'https' : 'http';
+    if (row.read<String>('host') != api.server.host ||
+        row.read<int>('port') != api.server.port ||
+        normScheme != api.server.scheme) {
+      return false;
+    }
+    final activeRow = await db
+        .customSelect("SELECT value FROM settings WHERE key='active_token_key'")
+        .getSingleOrNull();
+    final activeKey = activeRow?.read<String>('value').trim() ?? '';
+    final boundId = api.connectionId?.trim() ?? '';
+    if (activeKey != boundId) return false;
+    return true;
   }
 
   int _syncEpoch = 0;
@@ -719,21 +1021,51 @@ class Repository {
     final cached = _syncEnabledCache;
     if (cached != null) return cached;
     final loaded = (await db.setting('peach_sync')) == 'true';
+    final roPaused = (await db.setting('sync_readonly_paused')) == 'true';
     if (_disposed) return false;
+    if (roPaused) _serverReadOnly = true;
     return _syncEnabledCache ??= loaded;
   }
 
   Future<void> setSyncEnabled(bool enabled) async {
+    var committed = false;
+    var roPaused = false;
+    await db.transaction(() async {
+      if (!await _isActiveServerTx()) return;
+      roPaused = (await db.setting('sync_readonly_paused')) == 'true';
+      if (!enabled) {
+        await db.setSetting('last_sync_at', '');
+      }
+      await db.setSetting('peach_sync', '$enabled');
+      committed = true;
+    });
+    if (!committed || _disposed) return;
     _syncEnabledCache = enabled;
     _syncEpoch++;
     if (enabled) {
-      _serverReadOnly = false;
+      // 仅开关切换不解除服务端 409 只读熔断，须由手动同步探活成功后再恢复
+      _serverReadOnly = roPaused;
     } else {
       _syncCancelToken?.cancel('sync_disabled');
       _syncCancelToken = null;
-      await db.setSetting('last_sync_at', '');
     }
-    await db.setSetting('peach_sync', '$enabled');
+  }
+
+  void _clearServerReadOnly() {
+    if (!_serverReadOnly) return;
+    _serverReadOnly = false;
+    _readOnlyProbeAllowed = false;
+    unawaited(
+      db.setSetting('sync_readonly_paused', 'false').catchError((Object _) {}),
+    );
+  }
+
+  void _latchServerReadOnly() {
+    if (_serverReadOnly) return;
+    _serverReadOnly = true;
+    unawaited(
+      db.setSetting('sync_readonly_paused', 'true').catchError((Object _) {}),
+    );
   }
 
   void clearImageCache() {
@@ -864,8 +1196,10 @@ class Repository {
     final startRev = _localRev;
     try {
       final data = await api.json('/api/items', params);
+      if (_disposed) return CatalogPage(data);
       final page = CatalogPage(data);
       await db.transaction(() async {
+        if (!await _isActiveServerTx()) return;
         await db.customStatement(
           'INSERT OR REPLACE INTO catalog_pages VALUES (?,?,?)',
           [
@@ -2475,6 +2809,31 @@ class Repository {
     }
   }
 
+  static const maxOnlineSubtitleBytes = 2 * 1024 * 1024;
+  static const subtitleCacheQuotaBytes = 20 * 1024 * 1024;
+
+  Future<void> _pruneSubtitleCacheTx() async {
+    final used = await db
+        .customSelect(
+          'SELECT COALESCE(SUM(LENGTH(CAST(vtt_content AS BLOB)) + LENGTH(CAST(name AS BLOB))), 0) AS n FROM subtitle_cache',
+        )
+        .getSingle();
+    if (used.read<int>('n') <= subtitleCacheQuotaBytes) return;
+    await db.customStatement(
+      '''
+      DELETE FROM subtitle_cache WHERE rowid IN (
+        SELECT rid FROM (
+          SELECT rowid AS rid,
+                 SUM(LENGTH(CAST(vtt_content AS BLOB)) + LENGTH(CAST(name AS BLOB)))
+                   OVER (ORDER BY updated_at DESC, rowid DESC) AS running_bytes
+          FROM subtitle_cache
+        ) WHERE running_bytes > ?
+      )
+      ''',
+      [subtitleCacheQuotaBytes],
+    );
+  }
+
   Future<({SubtitleTrack track, String text})> downloadOnlineSubtitle(
     int assetId,
     String subtitleId,
@@ -2491,10 +2850,11 @@ class Repository {
     }
     final lang = _subtitleLanguages.contains(language) ? language : 'zh';
     try {
-      final content = await api.read<String>(
+      final content = await api.readBoundedText(
         '/api/subtitles/subtitlecat/$id/${file.index}',
         params: {'language': lang},
-        type: ResponseType.plain,
+        maxBytes: maxOnlineSubtitleBytes,
+        overflowMessage: '在线字幕文件超过 2 MB 上限，已取消加载',
       );
       if (_disposed) {
         throw const PeachFailure('服务器已切换，字幕加载已取消');
@@ -2515,6 +2875,7 @@ class Repository {
           'INSERT OR REPLACE INTO subtitle_cache VALUES (?,?,?,?,?)',
           [assetId, trackId, name, validContent, db.now],
         );
+        await _pruneSubtitleCacheTx();
         written = true;
       });
       if (!written || _disposed) {
@@ -2561,9 +2922,10 @@ class Repository {
       return cached['text'];
     }
     try {
-      final content = await api.read<String>(
+      final content = await api.readBoundedText(
         track.path,
-        type: ResponseType.plain,
+        maxBytes: maxOnlineSubtitleBytes,
+        overflowMessage: '外挂字幕文件超过 2 MB 上限，已取消加载',
       );
       if (_disposed) return null;
       if (content == null || !isValidWebVtt(content)) {
@@ -2576,6 +2938,7 @@ class Repository {
           'INSERT OR REPLACE INTO subtitle_cache VALUES (?,?,?,?,?)',
           [id, track.id, track.name, content, db.now],
         );
+        await _pruneSubtitleCacheTx();
         written = true;
       });
       if (!written || _disposed) return null;
@@ -2599,6 +2962,15 @@ class Repository {
         )
         .getSingleOrNull();
     if (row == null || _disposed || !await _isActiveServerTx()) return null;
+    // 命中缓存时刷新访问时间，使 20 MB 配额按最近访问顺序淘汰
+    unawaited(
+      db
+          .customStatement(
+            'UPDATE subtitle_cache SET updated_at=? WHERE asset_id=? AND track_id=?',
+            [db.now, id, trackId],
+          )
+          .catchError((Object _) {}),
+    );
     return {
       'id': trackId,
       'name': row.read<String>('name'),
@@ -3084,17 +3456,23 @@ class Repository {
     required int epoch,
   }) async {
     if (!_canWrite(epoch)) return (_WriteOutcome.cancelled, null);
+    final isManualProbe = _isActiveManualProbe();
+    if (_serverReadOnly && !isManualProbe) {
+      return (_WriteOutcome.readOnly, null);
+    }
     try {
       final resp = await api.postJson(
         path,
         body,
         cancelToken: _ensureCancelToken(),
       );
+      if (isManualProbe && _isActiveManualProbe()) _clearServerReadOnly();
       return (_WriteOutcome.ok, resp);
     } on PeachFailure catch (failure) {
       if (!_canWrite(epoch)) return (_WriteOutcome.cancelled, null);
       if (failure.status == 409) {
-        _serverReadOnly = true;
+        _readOnlyProbeAllowed = false;
+        _latchServerReadOnly();
         return (_WriteOutcome.readOnly, null);
       }
       if (failure.uncertain) {
@@ -3115,13 +3493,19 @@ class Repository {
     required int epoch,
   }) async {
     if (!_canWrite(epoch)) return _WriteOutcome.cancelled;
+    final isManualProbe = _isActiveManualProbe();
+    if (_serverReadOnly && !isManualProbe) {
+      return _WriteOutcome.readOnly;
+    }
     try {
       await api.postJson(path, body, cancelToken: _ensureCancelToken());
+      if (isManualProbe && _isActiveManualProbe()) _clearServerReadOnly();
       return _WriteOutcome.ok;
     } on PeachFailure catch (failure) {
       if (!_canWrite(epoch)) return _WriteOutcome.cancelled;
       if (failure.status == 409) {
-        _serverReadOnly = true;
+        _readOnlyProbeAllowed = false;
+        _latchServerReadOnly();
         return _WriteOutcome.readOnly;
       }
       if (failure.uncertain) {
@@ -3138,8 +3522,13 @@ class Repository {
     Json body, {
     Map<String, dynamic> params = const {},
     required int epoch,
+    bool Function(Json resp)? verifyReceipt,
   }) async {
     if (!_canWrite(epoch)) return (_WriteOutcome.cancelled, null);
+    final isManualProbe = _isActiveManualProbe();
+    if (_serverReadOnly && !isManualProbe) {
+      return (_WriteOutcome.readOnly, null);
+    }
     try {
       final resp = await api.putJson(
         path,
@@ -3147,11 +3536,16 @@ class Repository {
         params: params,
         cancelToken: _ensureCancelToken(),
       );
+      if (verifyReceipt != null && !verifyReceipt(resp)) {
+        return (_WriteOutcome.failed, null);
+      }
+      if (isManualProbe && _isActiveManualProbe()) _clearServerReadOnly();
       return (_WriteOutcome.ok, resp);
     } on PeachFailure catch (failure) {
       if (!_canWrite(epoch)) return (_WriteOutcome.cancelled, null);
       if (failure.status == 409) {
-        _serverReadOnly = true;
+        _readOnlyProbeAllowed = false;
+        _latchServerReadOnly();
         return (_WriteOutcome.readOnly, null);
       }
       if (failure.uncertain) {
@@ -3428,6 +3822,13 @@ class Repository {
         },
         params: {'video': 'item:$id'},
         epoch: epoch,
+        verifyReceipt: (resp) =>
+            _verifyMemoryPutResponse(
+              resp,
+              sentSeconds: seconds,
+              sentUpdatedAt: current.updatedAt,
+            ) !=
+            null,
       );
       if (putRes != _WriteOutcome.ok) return putRes;
       final verified = _verifyMemoryPutResponse(
@@ -5107,7 +5508,7 @@ class Repository {
     return 0;
   }
 
-  Future<SyncReport> syncWithPeach() async {
+  Future<SyncReport> syncWithPeach({bool manual = true}) async {
     if (!await isSyncEnabled()) {
       throw const PeachFailure('请先开启「同步观影记录到 Peach」');
     }
@@ -5116,7 +5517,7 @@ class Repository {
     if (inflight != null && _activeSyncEpoch == epoch) {
       return inflight;
     }
-    final future = _runSyncWithPeach(epoch);
+    final future = _runSyncWithPeach(epoch, manual: manual);
     _activeSync = future;
     _activeSyncEpoch = epoch;
     try {
@@ -5131,15 +5532,35 @@ class Repository {
   Future<bool> syncQuietly() async {
     if (!await isSyncEnabled()) return false;
     try {
-      await syncWithPeach();
+      await syncWithPeach(manual: false);
       return true;
     } catch (_) {
       return false;
     }
   }
 
-  Future<SyncReport> _runSyncWithPeach(int epoch) async {
-    _serverReadOnly = false;
+  Future<SyncReport> _runSyncWithPeach(
+    int epoch, {
+    required bool manual,
+  }) async {
+    if (!manual || !_serverReadOnly) {
+      return _executeSyncWithPeach(epoch);
+    }
+    final probeGen = ++_manualProbeGen;
+    _readOnlyProbeAllowed = true;
+    try {
+      return await runZoned(
+        () => _executeSyncWithPeach(epoch),
+        zoneValues: {_manualProbeZoneKey: probeGen},
+      );
+    } finally {
+      if (_manualProbeGen == probeGen) {
+        _readOnlyProbeAllowed = false;
+      }
+    }
+  }
+
+  Future<SyncReport> _executeSyncWithPeach(int epoch) async {
     final lastSyncMs =
         int.tryParse(await db.setting('last_sync_at') ?? '') ?? 0;
     final hadSyncedBefore = lastSyncMs > 0;
@@ -5173,7 +5594,7 @@ class Repository {
           )
           .get();
       for (final row in outboxRows) {
-        if (!_canWrite(epoch) || _serverReadOnly) break;
+        if (!_canWrite(epoch) || _writesPausedByReadOnly) break;
         final domain = row.read<String>('domain');
         final entityKey = row.read<String>('entity_key');
         final outcome = await _flushEntity(
@@ -5262,7 +5683,7 @@ class Repository {
         }
       });
       for (final entry in localWantMap.entries) {
-        if (!_canWrite(epoch) || _serverReadOnly) break;
+        if (!_canWrite(epoch) || _writesPausedByReadOnly) break;
         if (flushedWantCodes.contains(entry.key) ||
             remoteWantCodes.contains(entry.key) ||
             entry.value.isEmpty) {
@@ -5345,7 +5766,7 @@ class Repository {
       if (!(laterFetched.truncated &&
           laterFetched.explicitAbsentIds.isNotEmpty)) {
         for (final key in localLaterKeys) {
-          if (!_canWrite(epoch) || _serverReadOnly) break;
+          if (!_canWrite(epoch) || _writesPausedByReadOnly) break;
           final id = int.tryParse(key);
           if (id == null ||
               flushedLaterKeys.contains(key) ||
@@ -5444,7 +5865,7 @@ class Repository {
       if (!(seenFetched.truncated &&
           seenFetched.explicitAbsentIds.isNotEmpty)) {
         for (final id in localWatchedIds) {
-          if (!_canWrite(epoch) || _serverReadOnly) break;
+          if (!_canWrite(epoch) || _writesPausedByReadOnly) break;
           if (flushedWatchedIds.contains(id) || remoteSeenIds.contains(id)) {
             continue;
           }
@@ -5589,7 +6010,7 @@ class Repository {
           !(climaxFetched.truncated &&
               climaxFetched.explicitAbsentIds.isNotEmpty)) {
         for (final entry in localClimaxMap.entries) {
-          if (!_canWrite(epoch) || _serverReadOnly) break;
+          if (!_canWrite(epoch) || _writesPausedByReadOnly) break;
           final id = entry.key;
           final key = '$id';
           final localCount = entry.value.count;
@@ -5723,7 +6144,7 @@ class Repository {
           )
           .get();
       for (final r in localProgressRows) {
-        if (!_canWrite(epoch) || _serverReadOnly) break;
+        if (!_canWrite(epoch) || _writesPausedByReadOnly) break;
         final id = r.read<int>('asset_id');
         if (flushedProgressIds.contains(id)) continue;
         final outcome = await _serialized('progress:$id', () async {
@@ -5768,6 +6189,13 @@ class Repository {
             },
             params: {'video': 'item:$id'},
             epoch: epoch,
+            verifyReceipt: (resp) =>
+                _verifyMemoryPutResponse(
+                  resp,
+                  sentSeconds: seconds,
+                  sentUpdatedAt: checkpointUpdatedAt,
+                ) !=
+                null,
           );
           if (putRes != _WriteOutcome.ok) return putRes;
           final verified = _verifyMemoryPutResponse(

@@ -16,14 +16,14 @@ class PeachDatabase extends GeneratedDatabase {
       );
 
   @override
-  int get schemaVersion => 9;
+  int get schemaVersion => 10;
   @override
   Iterable<TableInfo<Table, Object?>> get allTables => const [];
   @override
   List<DatabaseSchemaEntity> get allSchemaEntities => const [];
 
   static const baseSchema = [
-    'CREATE TABLE server_config (id INTEGER PRIMARY KEY CHECK(id=1), host TEXT NOT NULL, port INTEGER NOT NULL, scheme TEXT NOT NULL CHECK(scheme=\'http\'), created_at INTEGER NOT NULL)',
+    "CREATE TABLE server_config (id INTEGER PRIMARY KEY CHECK(id=1), host TEXT NOT NULL, port INTEGER NOT NULL, scheme TEXT NOT NULL CHECK(scheme IN ('http','https')), created_at INTEGER NOT NULL)",
     'CREATE TABLE library_cache (asset_id INTEGER PRIMARY KEY, code TEXT, title TEXT NOT NULL, cover_code TEXT, has_cover INTEGER NOT NULL, cover_version TEXT, duration_ms INTEGER, width INTEGER, height INTEGER, release_date TEXT, raw_json TEXT NOT NULL, updated_at INTEGER NOT NULL)',
     'CREATE TABLE item_detail_cache (asset_id INTEGER PRIMARY KEY, raw_json TEXT NOT NULL, updated_at INTEGER NOT NULL)',
     'CREATE TABLE playback_progress (asset_id INTEGER PRIMARY KEY, position_ms INTEGER NOT NULL, duration_ms INTEGER NOT NULL, finished INTEGER NOT NULL, updated_at INTEGER NOT NULL)',
@@ -114,6 +114,12 @@ class PeachDatabase extends GeneratedDatabase {
     )
     ''',
   ];
+  static const tenthSchema = [
+    "CREATE TABLE IF NOT EXISTS server_config_v10 (id INTEGER PRIMARY KEY CHECK(id=1), host TEXT NOT NULL, port INTEGER NOT NULL, scheme TEXT NOT NULL CHECK(scheme IN ('http','https')), created_at INTEGER NOT NULL)",
+    "INSERT OR REPLACE INTO server_config_v10 (id, host, port, scheme, created_at) SELECT id, host, port, CASE WHEN scheme IN ('http','https') THEN scheme ELSE 'http' END, created_at FROM server_config",
+    'DROP TABLE server_config',
+    'ALTER TABLE server_config_v10 RENAME TO server_config',
+  ];
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -171,6 +177,13 @@ class PeachDatabase extends GeneratedDatabase {
         for (final sql in ninthSchema) {
           await customStatement(sql);
         }
+      }
+      if (from < 10 && to >= 10) {
+        await transaction(() async {
+          for (final sql in tenthSchema) {
+            await customStatement(sql);
+          }
+        });
       }
     },
   );

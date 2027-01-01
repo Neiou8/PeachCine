@@ -55,6 +55,9 @@ class PlaybackService : MediaSessionService() {
         decoder: String,
         previewOnly: Boolean = false
     ): ExoPlayer {
+        require(origin.scheme == "http" || origin.scheme == "https") {
+            "Unsupported media origin scheme"
+        }
         val timing = Startup()
         startup = timing
         val client = transport.newBuilder()
@@ -91,7 +94,7 @@ class PlaybackService : MediaSessionService() {
         allowedSubtitleUris = emptySet()
         val http = OkHttpDataSource.Factory(client)
         val guarded = ResolvingDataSource.Factory(DefaultDataSource.Factory(this, http)) { spec ->
-            if (spec.uri.scheme != "http" && spec.uri !in allowedSubtitleUris) {
+            if (spec.uri.scheme != origin.scheme && spec.uri !in allowedSubtitleUris) {
                 throw IOException("Unsupported media URI")
             }
             spec

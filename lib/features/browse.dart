@@ -2372,34 +2372,42 @@ class _ItemPageState extends ConsumerState<ItemPage> {
                     alignment: Alignment.centerLeft,
                     child: OfflineBanner(),
                   ),
-                const SizedBox(height: 10),
+                const SizedBox(height: 8),
                 Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
+                  spacing: 5,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     if (watched)
                       const PeachMetaChip(
                         '已看',
                         positive: true,
+                        dense: true,
                         icon: Icons.check_circle_rounded,
                       ),
                     if (item.code?.isNotEmpty == true)
-                      PeachMetaChip(item.code!, highlighted: true),
+                      PeachMetaChip(item.code!, highlighted: true, dense: true),
                     if (item.releaseDate?.isNotEmpty == true)
                       PeachMetaChip(
                         item.releaseDate!,
+                        dense: true,
                         icon: Icons.calendar_today_outlined,
                       ),
                     if (item.duration != null && item.duration! > 0)
                       PeachMetaChip(
-                        '${(item.duration! / 60).round()} 分钟',
+                        '${(item.duration! / 60).round()}分钟',
+                        dense: true,
                         icon: Icons.schedule_rounded,
                       ),
                     if ((item.width ?? 0) > 0 && (item.height ?? 0) > 0)
-                      PeachMetaChip('${item.width} × ${item.height}'),
+                      PeachMetaChip(
+                        '${item.width}×${item.height}',
+                        dense: true,
+                      ),
                     if (item.studio?.isNotEmpty == true)
                       PeachMetaChip(
                         item.studio!,
+                        dense: true,
                         icon: Icons.business_outlined,
                         onTap: () => context.push(
                           route('/catalog', {
@@ -2411,6 +2419,7 @@ class _ItemPageState extends ConsumerState<ItemPage> {
                     for (final s in detail.series.where((e) => e.isNotEmpty))
                       PeachMetaChip(
                         s,
+                        dense: true,
                         icon: Icons.collections_bookmark_outlined,
                         onTap: () => context.push(
                           route('/catalog', {'scope': s, 'kind': 'series'}),
@@ -2418,13 +2427,21 @@ class _ItemPageState extends ConsumerState<ItemPage> {
                       ),
                   ],
                 ),
-                const SizedBox(height: 18),
+                const SizedBox(height: 8),
                 Wrap(
-                  spacing: 10,
-                  runSpacing: 10,
+                  spacing: 8,
+                  runSpacing: 0,
                   children: [
                     if (item.medium == 'video')
                       FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          minimumSize: const Size(48, 36),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 13,
+                            vertical: 6,
+                          ),
+                          tapTargetSize: MaterialTapTargetSize.padded,
+                        ),
                         onPressed: () async {
                           await context.push(
                             route('/play', {
@@ -2441,7 +2458,7 @@ class _ItemPageState extends ConsumerState<ItemPage> {
                             await refresh();
                           }
                         },
-                        icon: const Icon(Icons.play_arrow_rounded, size: 22),
+                        icon: const Icon(Icons.play_arrow_rounded, size: 18),
                         label: Text(
                           (position ?? 0) > 0
                               ? '继续播放 · ${playbackTime(position!)}'
@@ -2455,18 +2472,25 @@ class _ItemPageState extends ConsumerState<ItemPage> {
                       id: '$id',
                       title: item.title,
                       label: '稍后再看',
+                      compact: true,
                     ),
                     if (item.medium == 'video')
                       OutlinedButton.icon(
-                        style: watched
-                            ? OutlinedButton.styleFrom(
-                                backgroundColor: t.leafSoft,
-                                foregroundColor: t.leaf,
-                                side: BorderSide(
+                        style: OutlinedButton.styleFrom(
+                          backgroundColor: watched ? t.leafSoft : null,
+                          foregroundColor: watched ? t.leaf : null,
+                          side: watched
+                              ? BorderSide(
                                   color: t.leaf.withValues(alpha: 0.45),
-                                ),
-                              )
-                            : null,
+                                )
+                              : null,
+                          minimumSize: const Size(48, 36),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 11,
+                            vertical: 6,
+                          ),
+                          tapTargetSize: MaterialTapTargetSize.padded,
+                        ),
                         onPressed: () async {
                           await repo.setWatched(
                             id,
@@ -2482,13 +2506,13 @@ class _ItemPageState extends ConsumerState<ItemPage> {
                           watched
                               ? Icons.check_circle_rounded
                               : Icons.check_circle_outline_rounded,
-                          size: 19,
+                          size: 16,
                         ),
                         label: Text(watched ? '已看' : '标为已看'),
                       ),
                   ],
                 ),
-                const SizedBox(height: 14),
+                const SizedBox(height: 8),
                 _ItemFeedbackCard(
                   key: ValueKey(
                     'item-feedback-$id-${feedback.liked}-${feedback.disliked}-${feedback.rating}',
@@ -2897,38 +2921,50 @@ class _ItemWatchStatsCard extends StatelessWidget {
                 ),
               ],
             ),
-            const SizedBox(height: 10),
+            const SizedBox(height: 8),
             Wrap(
-              spacing: 8,
-              runSpacing: 8,
+              spacing: 6,
+              runSpacing: 6,
               children: [
                 if (stats.playCount > 0)
                   PeachMetaChip(
                     '播放 ${stats.playCount} 次',
+                    dense: true,
                     icon: Icons.play_arrow_rounded,
                   ),
                 if (stats.playSeconds > 0)
                   PeachMetaChip(
-                    '真实观看 ${_formatDuration(stats.playSeconds)}',
+                    '实看 ${_formatDuration(stats.playSeconds)}',
                     highlighted: true,
+                    dense: true,
                     icon: Icons.timer_outlined,
                   ),
                 if (realPct != null && stats.playSeconds > 0)
                   PeachMetaChip(
                     '实看 $realPct%',
                     positive: realPct >= 80,
+                    dense: true,
                     icon: Icons.donut_large_rounded,
                   ),
                 if (maxPct > 0 &&
                     (realPct == null || (maxPct - realPct).abs() >= 10))
-                  PeachMetaChip('最远进度 $maxPct%', icon: Icons.flag_outlined),
+                  PeachMetaChip(
+                    '最远 $maxPct%',
+                    dense: true,
+                    icon: Icons.flag_outlined,
+                  ),
                 if (stats.seekCount > 0)
                   PeachMetaChip(
                     '跳转 ${stats.seekCount} 次',
+                    dense: true,
                     icon: Icons.fast_forward_outlined,
                   ),
                 if (stats.isSkimmed)
-                  const PeachMetaChip('快进略看', icon: Icons.fast_forward_rounded),
+                  const PeachMetaChip(
+                    '快进略看',
+                    dense: true,
+                    icon: Icons.fast_forward_rounded,
+                  ),
               ],
             ),
           ],
@@ -2988,25 +3024,30 @@ class _ItemFeedbackCardState extends ConsumerState<_ItemFeedbackCard> {
         border: Border.all(color: t.border),
       ),
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+        padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Wrap(
               spacing: 8,
-              runSpacing: 8,
+              runSpacing: 0,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 OutlinedButton.icon(
-                  style: _state.liked
-                      ? OutlinedButton.styleFrom(
-                          backgroundColor: t.accentSoft,
-                          foregroundColor: t.accentText,
-                          side: BorderSide(
-                            color: t.accent.withValues(alpha: 0.45),
-                          ),
-                        )
-                      : null,
+                  style: OutlinedButton.styleFrom(
+                    backgroundColor: _state.liked ? t.accentSoft : null,
+                    foregroundColor: _state.liked ? t.accentText : null,
+                    side: _state.liked
+                        ? BorderSide(color: t.accent.withValues(alpha: 0.45))
+                        : null,
+                    minimumSize: const Size(48, 30),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 4,
+                    ),
+                    tapTargetSize: MaterialTapTargetSize.padded,
+                    textStyle: Theme.of(context).textTheme.labelMedium,
+                  ),
                   onPressed: _busy
                       ? null
                       : () => _run(
@@ -3017,18 +3058,23 @@ class _ItemFeedbackCardState extends ConsumerState<_ItemFeedbackCard> {
                     _state.liked
                         ? Icons.favorite_rounded
                         : Icons.favorite_border_rounded,
-                    size: 18,
+                    size: 15,
                   ),
                   label: Text(_state.liked ? '已喜欢' : '喜欢'),
                 ),
                 OutlinedButton.icon(
-                  style: _state.disliked
-                      ? OutlinedButton.styleFrom(
-                          backgroundColor: t.surfaceTonal,
-                          foregroundColor: t.inkPrimary,
-                          side: BorderSide(color: t.border),
-                        )
-                      : null,
+                  style: OutlinedButton.styleFrom(
+                    backgroundColor: _state.disliked ? t.surfaceTonal : null,
+                    foregroundColor: _state.disliked ? t.inkPrimary : null,
+                    side: _state.disliked ? BorderSide(color: t.border) : null,
+                    minimumSize: const Size(48, 30),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 4,
+                    ),
+                    tapTargetSize: MaterialTapTargetSize.padded,
+                    textStyle: Theme.of(context).textTheme.labelMedium,
+                  ),
                   onPressed: _busy
                       ? null
                       : () => _run((repo) async {
@@ -3046,13 +3092,13 @@ class _ItemFeedbackCardState extends ConsumerState<_ItemFeedbackCard> {
                     _state.disliked
                         ? Icons.thumb_down_rounded
                         : Icons.thumb_down_outlined,
-                    size: 18,
+                    size: 15,
                   ),
                   label: Text(_state.disliked ? '已不喜欢' : '不喜欢'),
                 ),
               ],
             ),
-            const SizedBox(height: 8),
+            const SizedBox(height: 4),
             Wrap(
               spacing: 2,
               runSpacing: 4,

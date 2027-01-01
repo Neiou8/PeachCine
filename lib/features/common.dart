@@ -276,6 +276,7 @@ class PeachMetaChip extends StatelessWidget {
     this.label, {
     this.highlighted = false,
     this.positive = false,
+    this.dense = false,
     this.icon,
     this.onTap,
     super.key,
@@ -284,6 +285,7 @@ class PeachMetaChip extends StatelessWidget {
   final String label;
   final bool highlighted;
   final bool positive;
+  final bool dense;
   final IconData? icon;
   final VoidCallback? onTap;
 
@@ -311,32 +313,41 @@ class PeachMetaChip extends StatelessWidget {
       overflow: TextOverflow.ellipsis,
       style: Theme.of(context).textTheme.labelMedium?.copyWith(
         color: fgColor,
+        fontSize: dense ? 11.5 : null,
         fontWeight: (highlighted || positive)
             ? FontWeight.w600
             : FontWeight.w500,
         fontFeatures: const [FontFeature.tabularFigures()],
       ),
     );
+    final radius = dense ? 6.0 : 8.0;
     final body = DecoratedBox(
       decoration: BoxDecoration(
         color: bgColor,
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(radius),
         border: Border.all(color: borderColor),
       ),
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+        padding: EdgeInsets.symmetric(
+          horizontal: dense ? 7 : 9,
+          vertical: dense ? 3 : 4,
+        ),
         child: LayoutBuilder(
           builder: (_, constraints) => Row(
             mainAxisSize: MainAxisSize.min,
             children: [
               if (icon != null) ...[
-                Icon(icon, size: 13, color: fgColor),
-                const SizedBox(width: 4),
+                Icon(icon, size: dense ? 12 : 13, color: fgColor),
+                SizedBox(width: dense ? 3 : 4),
               ],
               if (constraints.hasBoundedWidth) Flexible(child: text) else text,
               if (onTap != null) ...[
                 const SizedBox(width: 2),
-                Icon(Icons.chevron_right_rounded, size: 14, color: fgColor),
+                Icon(
+                  Icons.chevron_right_rounded,
+                  size: dense ? 13 : 14,
+                  color: fgColor,
+                ),
               ],
             ],
           ),
@@ -347,9 +358,12 @@ class PeachMetaChip extends StatelessWidget {
     return Material(
       color: Colors.transparent,
       child: InkWell(
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(radius),
         onTap: onTap,
-        child: body,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+          child: Center(widthFactor: 1, heightFactor: 1, child: body),
+        ),
       ),
     );
   }
@@ -1009,35 +1023,46 @@ class SavedButton extends ConsumerWidget {
     required this.id,
     required this.title,
     required this.label,
+    this.compact = false,
     super.key,
   });
   final String kind, id, title, label;
+  final bool compact;
+
+  ButtonStyle? _compactStyle(BuildContext context, {bool saved = false}) {
+    final t = context.peach;
+    if (!compact && !saved) return null;
+    return OutlinedButton.styleFrom(
+      backgroundColor: saved ? t.accentSoft : null,
+      foregroundColor: saved ? t.accentText : null,
+      side: saved ? BorderSide(color: t.accent.withValues(alpha: 0.45)) : null,
+      minimumSize: compact ? const Size(48, 36) : null,
+      padding: compact
+          ? const EdgeInsets.symmetric(horizontal: 11, vertical: 6)
+          : null,
+      tapTargetSize: MaterialTapTargetSize.padded,
+    );
+  }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final repository = ref.watch(repoProvider);
-    final t = context.peach;
     final normalizedKey = kind == 'want' ? normalizeWorkCode(id) : id;
     return LoadPane<bool>(
       key: ValueKey('saved-$kind-$normalizedKey'),
       loading: OutlinedButton.icon(
+        style: _compactStyle(context),
         onPressed: null,
-        icon: const SizedBox(
-          width: 16,
-          height: 16,
-          child: CircularProgressIndicator(strokeWidth: 2),
+        icon: SizedBox(
+          width: compact ? 14 : 16,
+          height: compact ? 14 : 16,
+          child: const CircularProgressIndicator(strokeWidth: 2),
         ),
         label: Text('加入$label'),
       ),
       load: () => repository.saved(kind, id),
       builder: (saved, refresh) => OutlinedButton.icon(
-        style: saved
-            ? OutlinedButton.styleFrom(
-                backgroundColor: t.accentSoft,
-                foregroundColor: t.accentText,
-                side: BorderSide(color: t.accent.withValues(alpha: 0.45)),
-              )
-            : null,
+        style: _compactStyle(context, saved: saved),
         onPressed: () async {
           final savedVersion = ref.read(savedVersionProvider.notifier);
           try {

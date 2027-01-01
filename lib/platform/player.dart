@@ -258,15 +258,58 @@ class _PlayerState extends ConsumerState<PlayerPage>
   bool usedDecodeCapabilities = false;
   bool decodeFallback = false;
   Future<Json>? timeline;
+  int _timelineGen = 0;
+  bool _timelineHasTiles = false;
+  bool _timelineFailedTransient = false;
+  DateTime? _timelineFetchedAt;
+  static const _timelineErrorRetryCooldown = Duration(seconds: 5);
+  static const _timelineEmptyRetryCooldown = Duration(seconds: 30);
+  bool get _supportsTimelinePreview => !widget.follow && !isPreview;
   String? overridePath;
   bool recorded = false;
   int startupPosition = 0;
-  Future<Json> _index() => repo.api
-      .json('/api/timeline', {'id': '${widget.id}'})
-      .catchError((Object _) {
+  Future<Json> _index() {
+    final gen = ++_timelineGen;
+    _timelineFetchedAt = null;
+    return repo.api
+        .json('/api/timeline', {'id': '${widget.id}'})
+        .then((meta) {
+          if (gen != _timelineGen) return meta;
+          _timelineFetchedAt = DateTime.now();
+          _timelineFailedTransient = false;
+          _timelineHasTiles =
+              timelineTile(meta, widget.id, 0) != null ||
+              timelineTile(object(meta['fallback']), widget.id, 0) != null;
+          return meta;
+        })
+        .catchError((Object error) {
+          if (gen != _timelineGen) return <String, dynamic>{};
+          _timelineFetchedAt = DateTime.now();
+          _timelineHasTiles = false;
+          _timelineFailedTransient =
+              !(error is PeachFailure && error.status == 404);
+          return <String, dynamic>{};
+        });
+  }
+
+  Future<Json> _ensureTimeline({bool retryIfStale = false}) {
+    if (!_supportsTimelinePreview) {
+      return Future.value(const <String, dynamic>{});
+    }
+    if (retryIfStale &&
+        timeline != null &&
+        !_timelineHasTiles &&
+        _timelineFetchedAt != null) {
+      final cooldown = _timelineFailedTransient
+          ? _timelineErrorRetryCooldown
+          : _timelineEmptyRetryCooldown;
+      if (DateTime.now().difference(_timelineFetchedAt!) >= cooldown) {
+        _timelineFetchedAt = null;
         timeline = null;
-        return <String, dynamic>{};
-      });
+      }
+    }
+    return timeline ??= _index();
+  }
 
   final startupClock = Stopwatch();
   int? planMs, prepareMs, responseMs, firstFrameMs;
@@ -688,7 +731,7 @@ class _PlayerState extends ConsumerState<PlayerPage>
     if (response != null) responseMs = start + response;
     if (frame != null && firstFrameMs == null) {
       firstFrameMs = start + frame;
-      if (!widget.follow && !isPreview) timeline ??= _index();
+      if (_supportsTimelinePreview) _ensureTimeline();
     }
     aheadMs = integer(message['aheadMs']) ?? 0;
     final status = integer(message['status']);
@@ -2272,6 +2315,9 @@ class _PlayerState extends ConsumerState<PlayerPage>
                           pointers.length == 1 &&
                           inGestureArea(x)) {
                         _cancelUpNext(dismissed: true);
+                        if (_supportsTimelinePreview) {
+                          _ensureTimeline(retryIfStale: true);
+                        }
                         seekGesture = SeekGesture(
                           pendingSeek ?? position,
                           x,
@@ -2367,47 +2413,198 @@ class _PlayerState extends ConsumerState<PlayerPage>
               ),
             ),
           if (!pip &&
-              !widget.follow &&
-              !isPreview &&
-              (seekPreview != null || slider != null))
-            IgnorePointer(
-              child: Align(
-                alignment: isImmersive
-                    ? const Alignment(0, -0.38)
-                    : Alignment.topCenter,
-                child: TimelinePreview(
-                  index: timeline ??= _index(),
-                  repo: repo,
-                  id: widget.id,
-                  position: displayedPosition,
+              _supportsTimelinePreview &&
+              duration > 0 &&
+              slider != null)
+            Positioned.fill(
+              child: IgnorePointer(
+                child: LayoutBuilder(
+                  builder: (ctx, constraints) {
+                    final safePad = isImmersive
+                        ? MediaQuery.paddingOf(ctx)
+                        : EdgeInsets.zero;
+                    final gestureLeft = isImmersive
+                        ? MediaQuery.systemGestureInsetsOf(ctx).left
+                        : 0.0;
+                    final leftInset = isImmersive
+                        ? max(20.0, gestureLeft + 8.0) +
+                              safePad.left +
+                              44.0 +
+                              8.0
+                        : 12.0;
+                    final rightInset = isImmersive
+                        ? max(12.0, safePad.right + 12.0)
+                        : 12.0;
+                    final bottomReserve = isImmersive
+                        ? 108.0 + safePad.bottom
+                        : 8.0;
+                    final availH = max(
+                      72.0,
+                      constraints.maxHeight - bottomReserve - 36,
+                    );
+                    final targetH = isImmersive ? 104.0 : 83.0;
+                    final availableW =
+                        constraints.maxWidth - leftInset - rightInset - 8.0;
+                    final ratio = (displayedPosition / duration).clamp(
+                      0.0,
+                      1.0,
+                    );
+                    if (availableW < 72.0) {
+                      return Stack(
+                        clipBehavior: Clip.none,
+                        children: [
+                          Positioned(
+                            left: leftInset,
+                            right: rightInset,
+                            bottom: bottomReserve,
+                            child: Align(
+                              alignment: Alignment.center,
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                  color: const Color(0xD9141418),
+                                  borderRadius: BorderRadius.circular(8),
+                                  border: Border.all(
+                                    color: Colors.white.withValues(alpha: 0.18),
+                                  ),
+                                ),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 4,
+                                  ),
+                                  child: Text(
+                                    playbackTime(displayedPosition),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      fontFeatures: [
+                                        FontFeature.tabularFigures(),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      );
+                    }
+                    final rawH = min(targetH, max(54.0, availH));
+                    final cardW = min(availableW, rawH * 16 / 9);
+                    final cardH = min(rawH, cardW * 9 / 16);
+                    // 滑轨实际起止点扣除两侧时间标签与安全区/滑块边距
+                    final sideChrome = (isImmersive ? 12.0 : 0.0) + 56.0 + 20.0;
+                    final trackStart = safePad.left + sideChrome;
+                    final trackEnd =
+                        constraints.maxWidth - safePad.right - sideChrome;
+                    final trackW = max(1.0, trackEnd - trackStart);
+                    final left = previewTrackLeft(
+                      ratio,
+                      constraints.maxWidth,
+                      cardW + 8,
+                      leftInset: leftInset,
+                      rightInset: rightInset,
+                      trackStart: trackStart,
+                      trackWidth: trackW,
+                    );
+                    return Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        Positioned(
+                          left: left,
+                          bottom: bottomReserve,
+                          child: TimelinePreview(
+                            index: _ensureTimeline(),
+                            repo: repo,
+                            id: widget.id,
+                            position: displayedPosition,
+                            duration: duration,
+                            timeLabel: playbackTime(displayedPosition),
+                            width: cardW,
+                            height: cardH,
+                          ),
+                        ),
+                      ],
+                    );
+                  },
                 ),
               ),
             ),
           if (!pip && seekPreview != null && seekGesture != null)
-            IgnorePointer(
-              child: Center(
-                child: Semantics(
-                  liveRegion: true,
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: Colors.black87,
-                      borderRadius: BorderRadius.circular(16),
-                    ),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 20,
-                        vertical: 12,
-                      ),
-                      child: Text(
-                        '${seekPreview! > seekGesture!.startMs ? '+' : '−'}${playbackTime((seekPreview! - seekGesture!.startMs).abs())}  ·  ${playbackTime(seekPreview!)}',
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 18,
-                          fontFeatures: [FontFeature.tabularFigures()],
+            Positioned.fill(
+              child: IgnorePointer(
+                child: LayoutBuilder(
+                  builder: (ctx, constraints) {
+                    final scaler = MediaQuery.textScalerOf(ctx);
+                    final pillH = scaler.scale(18.0) * 1.4 + 28.0;
+                    final captionH = scaler.scale(11.0) * 1.4 + 14.0;
+                    final maxPreviewH =
+                        constraints.maxHeight - pillH - captionH - 22.0;
+                    final showPreview =
+                        _supportsTimelinePreview &&
+                        duration > 0 &&
+                        maxPreviewH >= 54.0 &&
+                        constraints.maxWidth >= 104.0;
+                    final targetH = isImmersive ? 104.0 : 83.0;
+                    final rawH = min(targetH, max(54.0, maxPreviewH));
+                    final cardW = min(
+                      constraints.maxWidth - 24.0,
+                      rawH * 16 / 9,
+                    );
+                    final cardH = min(rawH, cardW * 9 / 16);
+                    return Center(
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (showPreview) ...[
+                              TimelinePreview(
+                                index: _ensureTimeline(),
+                                repo: repo,
+                                id: widget.id,
+                                position: displayedPosition,
+                                duration: duration,
+                                width: cardW,
+                                height: cardH,
+                              ),
+                              const SizedBox(height: 10),
+                            ],
+                            Semantics(
+                              liveRegion: true,
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                  color: Colors.black87,
+                                  borderRadius: BorderRadius.circular(16),
+                                ),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 20,
+                                    vertical: 12,
+                                  ),
+                                  child: Text(
+                                    '${seekPreview! > seekGesture!.startMs ? '+' : '−'}${playbackTime((seekPreview! - seekGesture!.startMs).abs())}  ·  ${playbackTime(seekPreview!)}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 18,
+                                      fontFeatures: [
+                                        FontFeature.tabularFigures(),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
                       ),
-                    ),
-                  ),
+                    );
+                  },
                 ),
               ),
             ),
@@ -2596,7 +2793,14 @@ class _PlayerState extends ConsumerState<PlayerPage>
                 semanticFormatterCallback: (value) =>
                     spokenPlaybackTime(value.round()),
                 onChangeStart: canSeek && seekGesture == null
-                    ? (_) => _cancelUpNext(dismissed: true)
+                    ? (value) {
+                        _cancelUpNext(dismissed: true);
+                        if (_supportsTimelinePreview) {
+                          _ensureTimeline(retryIfStale: true);
+                        }
+                        hideControls?.cancel();
+                        setState(() => slider = value);
+                      }
                     : null,
                 onChanged: canSeek && seekGesture == null
                     ? (value) {
@@ -3929,9 +4133,7 @@ class _OnlineSubtitleSearchSheetState
   @override
   void initState() {
     super.initState();
-    if (_controller.text.trim().length >= 3) {
-      unawaited(_runSearch(reset: true));
-    }
+    // 仅预填关键词，等待用户确认后再发起在线搜索请求。
   }
 
   @override
