@@ -255,6 +255,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     'background',
     'lock',
     'secure',
+    'privacy_notification',
     'theme',
     'peach_sync',
     'last_sync_at',
@@ -575,6 +576,67 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     }
   }
 
+  Future<void> _confirmDisconnectServer() async {
+    if (_busyKeys.contains('disconnect') || _switchingEndpoint) return;
+    var clearLocalData = false;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          title: const Text('退出当前服务器'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('断开后将清除当前服务器的登录凭据并暂停双向同步，需要重新输入服务器地址与 Token 才能进入片库。'),
+              const SizedBox(height: 12),
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                controlAffinity: ListTileControlAffinity.leading,
+                title: const Text('同时清除本机缓存、观影历史与备用地址'),
+                subtitle: const Text('若将设备交给他人或更换不同服务器，建议勾选'),
+                value: clearLocalData,
+                onChanged: (value) =>
+                    setDialogState(() => clearLocalData = value ?? false),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: Theme.of(dialogContext).colorScheme.error,
+                foregroundColor: Theme.of(dialogContext).colorScheme.onError,
+              ),
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('确认退出'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _busyKeys.add('disconnect'));
+    try {
+      await ref
+          .read(connectionProvider.notifier)
+          .disconnect(clearLocalData: clearLocalData);
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(errorText(error))));
+      }
+    } finally {
+      PaintingBinding.instance.imageCache.clear();
+      PaintingBinding.instance.imageCache.clearLiveImages();
+      if (mounted) setState(() => _busyKeys.remove('disconnect'));
+    }
+  }
+
   Future<void> _openExternalUrl(String url) async {
     var opened = false;
     try {
@@ -777,6 +839,31 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   ),
                   const Divider(indent: 52),
                   ListTile(
+                    leading: Icon(
+                      Icons.logout_rounded,
+                      color: Theme.of(context).colorScheme.error,
+                    ),
+                    title: Text(
+                      '退出当前服务器',
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
+                      ),
+                    ),
+                    subtitle: const Text('断开连接并清除当前登录凭据，返回连接配置页'),
+                    trailing: _busyKeys.contains('disconnect')
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.chevron_right_rounded),
+                    onTap:
+                        _busyKeys.contains('disconnect') || _switchingEndpoint
+                        ? null
+                        : _confirmDisconnectServer,
+                  ),
+                  const Divider(indent: 52),
+                  ListTile(
                     leading: const Icon(Icons.system_update_alt_rounded),
                     title: const Text('Peach 服务器版本'),
                     subtitle: Text(
@@ -893,9 +980,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 title: '隐私与安全',
                 children: [
                   SwitchListTile(
-                    secondary: const Icon(Icons.fingerprint_rounded),
+                    secondary: const Icon(Icons.lock_outline_rounded),
                     title: const Text('应用锁'),
-                    subtitle: const Text('启动及从后台返回时验证指纹或系统密码'),
+                    subtitle: const Text('启动及从后台返回时验证指纹、面容或系统密码'),
                     value: settings['lock'] == 'true',
                     onChanged: _busyKeys.contains('lock')
                         ? null
@@ -923,7 +1010,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                               if (context.mounted) {
                                 ScaffoldMessenger.of(context).showSnackBar(
                                   const SnackBar(
-                                    content: Text('请先配置系统锁屏密码或指纹'),
+                                    content: Text('请先配置系统锁屏密码、指纹或面容'),
                                   ),
                                 );
                               }
@@ -958,6 +1045,43 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                             } finally {
                               if (mounted) {
                                 setState(() => _busyKeys.remove('secure'));
+                                await _reload();
+                              }
+                            }
+                          },
+                  ),
+                  const Divider(indent: 52),
+                  SwitchListTile(
+                    secondary: const Icon(Icons.notifications_off_outlined),
+                    title: const Text('通知栏信息脱敏'),
+                    subtitle: const Text('播放时在锁屏与下拉通知栏隐藏真实作品标题'),
+                    value: settings['privacy_notification'] == 'true',
+                    onChanged: _busyKeys.contains('privacy_notification')
+                        ? null
+                        : (value) async {
+                            _loadGeneration++;
+                            setState(() {
+                              _busyKeys.add('privacy_notification');
+                              _settings = {
+                                ...?_settings,
+                                'privacy_notification': '$value',
+                              };
+                            });
+                            try {
+                              await systemChannel.invokeMethod<void>(
+                                'privacyNotification',
+                                value,
+                              );
+                              await db.setSetting(
+                                'privacy_notification',
+                                '$value',
+                              );
+                            } finally {
+                              if (mounted) {
+                                setState(
+                                  () =>
+                                      _busyKeys.remove('privacy_notification'),
+                                );
                                 await _reload();
                               }
                             }

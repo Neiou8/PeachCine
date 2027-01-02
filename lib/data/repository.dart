@@ -572,11 +572,108 @@ class Connection extends AsyncNotifier<PeachApi?> {
   static const _storage = FlutterSecureStorage();
   static const altServerSettingKey = 'alt_server_url';
   static const activeTokenKeySetting = 'active_token_key';
+  static const lastDisconnectedOriginKey = 'last_disconnected_origin';
+  static const lastDisconnectedFingerprintKey = 'last_disconnected_fingerprint';
+  static const pendingDeletedTokenKeysSetting = 'pending_deleted_token_keys';
   PeachDatabase get _db => ref.read(dbProvider);
   PeachApi? _current;
   Future<void> _opChain = Future<void>.value();
   int _connectionGen = 0;
   int _tokenSeq = 0;
+
+  String _identityFingerprint(ServerAddress address, String token) =>
+      sha256.convert(utf8.encode('${address.canonicalUrl}\n$token')).toString();
+
+  Future<void> _appendPendingDeletedTokenKeysTx(Iterable<String> keys) async {
+    final cleaned = keys.map((k) => k.trim()).where((k) => k.isNotEmpty);
+    if (cleaned.isEmpty) return;
+    final raw = (await _db.setting(pendingDeletedTokenKeysSetting)) ?? '';
+    final merged = <String>{};
+    if (raw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is List) {
+          for (final item in decoded) {
+            if (item is String && item.trim().isNotEmpty) {
+              merged.add(item.trim());
+            }
+          }
+        }
+      } catch (_) {}
+    }
+    merged.addAll(cleaned);
+    await _db.setSetting(
+      pendingDeletedTokenKeysSetting,
+      jsonEncode(merged.toList()),
+    );
+  }
+
+  Future<void> _removePendingDeletedTokenKeys(Iterable<String> keys) async {
+    final toRemove = keys
+        .map((k) => k.trim())
+        .where((k) => k.isNotEmpty)
+        .toSet();
+    if (toRemove.isEmpty) return;
+    final raw = (await _db.setting(pendingDeletedTokenKeysSetting)) ?? '';
+    if (raw.isEmpty) return;
+    final remaining = <String>[];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        for (final item in decoded) {
+          if (item is String) {
+            final k = item.trim();
+            if (k.isNotEmpty && !toRemove.contains(k)) {
+              remaining.add(k);
+            }
+          }
+        }
+      }
+    } catch (_) {
+      return;
+    }
+    await _db.setSetting(
+      pendingDeletedTokenKeysSetting,
+      remaining.isEmpty ? '' : jsonEncode(remaining),
+    );
+  }
+
+  Future<void> _drainPendingTokenDeletions() async {
+    final raw = (await _db.setting(pendingDeletedTokenKeysSetting)) ?? '';
+    if (raw.isEmpty) return;
+    final activeKey = (await _db.setting(activeTokenKeySetting))?.trim() ?? '';
+    final keys = <String>[];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        for (final item in decoded) {
+          if (item is String && item.trim().isNotEmpty) {
+            keys.add(item.trim());
+          }
+        }
+      }
+    } catch (_) {
+      await _db.setSetting(pendingDeletedTokenKeysSetting, '');
+      return;
+    }
+    if (keys.isEmpty) {
+      await _db.setSetting(pendingDeletedTokenKeysSetting, '');
+      return;
+    }
+    final remaining = <String>[];
+    for (final key in keys) {
+      if (key == activeKey) continue;
+      try {
+        await _storage.delete(key: key);
+      } catch (_) {
+        remaining.add(key);
+      }
+    }
+    await _db.setSetting(
+      pendingDeletedTokenKeysSetting,
+      remaining.isEmpty ? '' : jsonEncode(remaining),
+    );
+  }
 
   String _legacyKey(ServerAddress address) =>
       'app.peachcine.android.token.${address.display}';
@@ -624,6 +721,7 @@ class Connection extends AsyncNotifier<PeachApi?> {
   @override
   Future<PeachApi?> build() async {
     ref.onDispose(() => _current?.close());
+    await _drainPendingTokenDeletions();
     final row = await _db
         .customSelect('SELECT host, port, scheme FROM server_config WHERE id=1')
         .getSingleOrNull();
@@ -660,41 +758,67 @@ class Connection extends AsyncNotifier<PeachApi?> {
     }
   }
 
+  Future<Set<String>> _pendingDeletedTokenKeys() async {
+    final raw = (await _db.setting(pendingDeletedTokenKeysSetting)) ?? '';
+    if (raw.isEmpty) return const {};
+    final keys = <String>{};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        for (final item in decoded) {
+          if (item is String && item.trim().isNotEmpty) {
+            keys.add(item.trim());
+          }
+        }
+      }
+    } catch (_) {}
+    return keys;
+  }
+
   Future<bool> hasAlternateToken(ServerAddress alt) async {
-    final saved = await _storage.read(key: _altTokenKey(alt));
+    final altKey = _altTokenKey(alt);
+    if ((await _pendingDeletedTokenKeys()).contains(altKey)) return false;
+    final saved = await _storage.read(key: altKey);
     return saved != null && saved.isNotEmpty;
   }
 
   /// 配置或清除备用地址。每个源必须使用独立凭据，绝不向备用源发送当前连接的 Token。
-  Future<void> saveAlternateServer(ServerAddress? alt, {String? token}) =>
-      _serialized(() async {
-        final current = _current?.server;
-        final prevAlt = await alternateServer();
-        if (alt == null) {
-          await _db.setSetting(altServerSettingKey, '');
-          if (prevAlt != null) {
-            await _storage.delete(key: _altTokenKey(prevAlt));
-          }
-          return;
-        }
-        if (current != null && alt == current) {
-          throw const FormatException('备用地址不能与当前连接地址相同');
-        }
-        final trimmedToken = token?.trim() ?? '';
-        if (trimmedToken.isNotEmpty) {
-          await test(alt, trimmedToken);
-          await _storage.write(key: _altTokenKey(alt), value: trimmedToken);
-        } else {
-          final existing = await _storage.read(key: _altTokenKey(alt));
-          if (existing == null || existing.isEmpty) {
-            throw const FormatException('请为备用地址输入独立访问 Token');
-          }
-        }
-        await _db.setSetting(altServerSettingKey, alt.canonicalUrl);
-        if (prevAlt != null && prevAlt != alt) {
-          await _storage.delete(key: _altTokenKey(prevAlt));
-        }
-      });
+  Future<void> saveAlternateServer(
+    ServerAddress? alt, {
+    String? token,
+  }) => _serialized(() async {
+    final current = _current?.server;
+    final prevAlt = await alternateServer();
+    if (alt == null) {
+      await _db.setSetting(altServerSettingKey, '');
+      if (prevAlt != null) {
+        await _storage.delete(key: _altTokenKey(prevAlt));
+      }
+      return;
+    }
+    if (current != null && alt == current) {
+      throw const FormatException('备用地址不能与当前连接地址相同');
+    }
+    final trimmedToken = token?.trim() ?? '';
+    if (trimmedToken.isNotEmpty) {
+      await test(alt, trimmedToken);
+      final altKey = _altTokenKey(alt);
+      await _storage.write(key: altKey, value: trimmedToken);
+      // 若同一备用地址的旧 key 曾因删除失败留在待删队列，写入新凭据后必须移出待删队列
+      await _removePendingDeletedTokenKeys([altKey]);
+    } else {
+      final altKey = _altTokenKey(alt);
+      final pendingDelete = (await _pendingDeletedTokenKeys()).contains(altKey);
+      final existing = pendingDelete ? null : await _storage.read(key: altKey);
+      if (existing == null || existing.isEmpty) {
+        throw const FormatException('请为备用地址输入独立访问 Token');
+      }
+    }
+    await _db.setSetting(altServerSettingKey, alt.canonicalUrl);
+    if (prevAlt != null && prevAlt != alt) {
+      await _storage.delete(key: _altTokenKey(prevAlt));
+    }
+  });
 
   /// 切换到已配置的备用地址：仅使用备用地址独立保存的 Token，切换时撤销旧写授权并隔离本地状态。
   Future<ServerAddress> switchToAlternateServer() => _serialized(() async {
@@ -710,7 +834,9 @@ class Connection extends AsyncNotifier<PeachApi?> {
       throw const PeachFailure('备用地址与当前地址相同');
     }
     final altTokenKey = _altTokenKey(alt);
-    final altToken = await _storage.read(key: altTokenKey);
+    final altToken = (await _pendingDeletedTokenKeys()).contains(altTokenKey)
+        ? null
+        : await _storage.read(key: altTokenKey);
     if (altToken == null || altToken.isEmpty) {
       throw const PeachFailure('备用地址缺少独立 Token，请先点击该项配置');
     }
@@ -729,10 +855,9 @@ class Connection extends AsyncNotifier<PeachApi?> {
     final newActiveKey = _versionedTokenKey(alt);
     await _storage.write(key: newActiveKey, value: altToken);
     if (prevToken != null && prevToken.isNotEmpty) {
-      await _storage.write(
-        key: _altTokenKey(previous.server),
-        value: prevToken,
-      );
+      final prevAltKey = _altTokenKey(previous.server);
+      await _storage.write(key: prevAltKey, value: prevToken);
+      await _removePendingDeletedTokenKeys([prevAltKey]);
     }
 
     _connectionGen++;
@@ -799,13 +924,29 @@ class Connection extends AsyncNotifier<PeachApi?> {
           );
     final prevActiveKey =
         (await _db.setting(activeTokenKeySetting))?.trim() ?? '';
+    final lastDisconnectedOrigin =
+        (await _db.setting(lastDisconnectedOriginKey))?.trim() ?? '';
+    final lastDisconnectedFingerprint =
+        (await _db.setting(lastDisconnectedFingerprintKey))?.trim() ?? '';
     final oldToken = prevActiveKey.isNotEmpty
         ? await _storage.read(key: prevActiveKey)
         : (old == null ? null : await _storage.read(key: _legacyKey(old)));
-    final changed = old != null && old != server;
-    // 同地址下只要旧凭据缺失或与新凭据不同，即视为身份未确认，必须隔离旧状态与授权
+    final changed =
+        (old != null && old != server) ||
+        (old == null &&
+            lastDisconnectedOrigin.isNotEmpty &&
+            lastDisconnectedOrigin != server.canonicalUrl);
+    // 同地址下只要旧凭据缺失或与新凭据不同（含退出后重连同一地址但 Token 指纹不一致或缺失），即视为身份未确认，必须隔离旧状态与授权
+    final disconnectedSameOriginUnverified =
+        !changed &&
+        old == null &&
+        (lastDisconnectedOrigin.isNotEmpty ||
+            lastDisconnectedFingerprint.isNotEmpty) &&
+        (lastDisconnectedFingerprint.isEmpty ||
+            lastDisconnectedFingerprint != _identityFingerprint(server, token));
     final tokenChanged =
-        !changed && old != null && (oldToken == null || oldToken != token);
+        (!changed && old != null && (oldToken == null || oldToken != token)) ||
+        disconnectedSameOriginUnverified;
     final prevAlt = await alternateServer();
 
     // 先将新凭据写入独立版本化 key，由数据库事务原子激活，避免进程中途退出导致新 Token 组合旧授权/旧数据
@@ -816,34 +957,113 @@ class Connection extends AsyncNotifier<PeachApi?> {
     if (previous != null && (changed || tokenChanged)) {
       previous.writeGate = () => false;
     }
+    final keysToDelete = <String>[
+      if (prevActiveKey.isNotEmpty && prevActiveKey != newActiveKey)
+        prevActiveKey,
+      if (old != null) _legacyKey(old),
+      if ((changed || tokenChanged) && prevAlt != null) _altTokenKey(prevAlt),
+    ];
     await _db.transaction(() async {
       await _db.customStatement('DELETE FROM image_cache');
-      if (changed) {
+      if (changed || tokenChanged) {
+        // 切换服务器或同地址换 Token（身份变化/无法确认）时，彻底隔离旧账号的本地用户表、同步授权与备用连接配置
         await _wipeLocalUserStateTx();
         await _db.setSetting(altServerSettingKey, '');
-      } else if (tokenChanged) {
-        // 同地址换 Token 且身份无法确认时，暂停同步并彻底隔离旧账号的本地用户表与队列
-        await _wipeLocalUserStateTx();
       }
       await _db.customStatement(
         'INSERT OR REPLACE INTO server_config VALUES (1,?,?,?,?)',
         [server.host, server.port, server.scheme, _db.now],
       );
       await _db.setSetting(activeTokenKeySetting, newActiveKey);
+      await _db.setSetting(lastDisconnectedOriginKey, '');
+      await _db.setSetting(lastDisconnectedFingerprintKey, '');
+      await _appendPendingDeletedTokenKeysTx(keysToDelete);
     });
     state = AsyncData(
       _current = PeachApi(server, token, connectionId: newActiveKey),
     );
     previous?.close();
-    if (prevActiveKey.isNotEmpty && prevActiveKey != newActiveKey) {
-      await _storage.delete(key: prevActiveKey);
+    await _drainPendingTokenDeletions();
+  });
+
+  /// 断开当前服务器连接并清除当前登录凭据；可选是否一并清空本机缓存、观影历史与备用地址。
+  Future<void> disconnect({
+    bool clearLocalData = false,
+  }) => _serialized(() async {
+    final previous = _current;
+    final config = await _db
+        .customSelect('SELECT host, port, scheme FROM server_config WHERE id=1')
+        .getSingleOrNull();
+    final activeServer =
+        previous?.server ??
+        (config == null
+            ? null
+            : ServerAddress(
+                config.read<String>('host'),
+                config.read<int>('port'),
+                scheme:
+                    config.read<String>('scheme').trim().toLowerCase() ==
+                        'https'
+                    ? 'https'
+                    : 'http',
+              ));
+    final prevActiveKey =
+        (await _db.setting(activeTokenKeySetting))?.trim() ?? '';
+    final prevAlt = await alternateServer();
+    String? activeToken;
+    if (!clearLocalData && activeServer != null) {
+      try {
+        activeToken = prevActiveKey.isNotEmpty
+            ? await _storage.read(key: prevActiveKey)
+            : await _storage.read(key: _legacyKey(activeServer));
+      } catch (_) {
+        activeToken = null;
+      }
     }
-    if (old != null) {
-      await _storage.delete(key: _legacyKey(old));
+
+    final keysToDelete = <String>[
+      if (prevActiveKey.isNotEmpty) prevActiveKey,
+      if (activeServer != null) _legacyKey(activeServer),
+      if (clearLocalData && prevAlt != null) _altTokenKey(prevAlt),
+    ];
+
+    _connectionGen++;
+    if (previous != null) {
+      previous.writeGate = () => false;
     }
-    if (changed && prevAlt != null) {
-      await _storage.delete(key: _altTokenKey(prevAlt));
-    }
+    await _db.transaction(() async {
+      await _db.customStatement('DELETE FROM server_config WHERE id=1');
+      await _db.setSetting(activeTokenKeySetting, '');
+      await _db.setSetting('peach_sync', 'false');
+      // 无论是否清空本机历史，退出时一律清空待同步队列与只读熔断，防止跨会话误写入
+      await _db.customStatement('DELETE FROM sync_outbox');
+      await _db.customStatement(
+        "DELETE FROM settings WHERE key IN ('last_sync_at','sync_readonly_paused')",
+      );
+      if (clearLocalData) {
+        await _db.customStatement('DELETE FROM image_cache');
+        await _wipeLocalUserStateTx();
+        await _db.setSetting(altServerSettingKey, '');
+        await _db.setSetting(lastDisconnectedOriginKey, '');
+        await _db.setSetting(lastDisconnectedFingerprintKey, '');
+      } else if (activeServer != null) {
+        await _db.setSetting(
+          lastDisconnectedOriginKey,
+          activeServer.canonicalUrl,
+        );
+        await _db.setSetting(
+          lastDisconnectedFingerprintKey,
+          activeToken != null && activeToken.isNotEmpty
+              ? _identityFingerprint(activeServer, activeToken)
+              : '',
+        );
+      }
+      await _appendPendingDeletedTokenKeysTx(keysToDelete);
+    });
+    _current = null;
+    state = const AsyncData(null);
+    previous?.close();
+    await _drainPendingTokenDeletions();
   });
 }
 
@@ -973,7 +1193,15 @@ class Repository {
     final row = await db
         .customSelect('SELECT host, port, scheme FROM server_config WHERE id=1')
         .getSingleOrNull();
-    if (row == null) return true;
+    final activeRow = await db
+        .customSelect("SELECT value FROM settings WHERE key='active_token_key'")
+        .getSingleOrNull();
+    final boundId = api.connectionId?.trim() ?? '';
+    if (row == null) {
+      // 若曾通过 Connection 建立过真实会话（含退出后 active_token_key 被清空），无配置行时一律拒绝旧会话落库
+      if (boundId.isNotEmpty || activeRow != null) return false;
+      return true;
+    }
     final rowScheme = row.read<String>('scheme').trim().toLowerCase();
     final normScheme = rowScheme == 'https' ? 'https' : 'http';
     if (row.read<String>('host') != api.server.host ||
@@ -981,11 +1209,7 @@ class Repository {
         normScheme != api.server.scheme) {
       return false;
     }
-    final activeRow = await db
-        .customSelect("SELECT value FROM settings WHERE key='active_token_key'")
-        .getSingleOrNull();
     final activeKey = activeRow?.read<String>('value').trim() ?? '';
-    final boundId = api.connectionId?.trim() ?? '';
     if (activeKey != boundId) return false;
     return true;
   }

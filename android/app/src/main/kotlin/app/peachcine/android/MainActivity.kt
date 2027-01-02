@@ -66,7 +66,33 @@ class MainActivity : FlutterFragmentActivity() {
     private var sink: EventChannel.EventSink? = null
     private val handler = Handler(Looper.getMainLooper())
     private var background = false
+    private var privacyNotification = false
+    private var currentRawTitle: String? = null
     private var baseItem: MediaItem? = null
+
+    private fun buildMediaMetadata(rawTitle: String?): MediaMetadata =
+        if (privacyNotification) {
+            PlaybackService.SANITIZED_METADATA
+        } else {
+            MediaMetadata.Builder()
+                .setTitle(rawTitle)
+                .build()
+        }
+
+    private fun refreshActiveMediaMetadata() {
+        PlaybackService.current?.setPrivacyNotification(privacyNotification)
+        val currentBase = baseItem ?: return
+        val metadata = buildMediaMetadata(currentRawTitle)
+        val updatedBase = currentBase.buildUpon().setMediaMetadata(metadata).build()
+        baseItem = updatedBase
+        val active = player ?: return
+        if (active.mediaItemCount > 0) {
+            val index = active.currentMediaItemIndex
+            val currentItem = active.getMediaItemAt(index)
+            val updatedItem = currentItem.buildUpon().setMediaMetadata(metadata).build()
+            active.replaceMediaItem(index, updatedItem)
+        }
+    }
     private var mediaGeneration = 0
     private val loadedSubtitles = LinkedHashMap<String, MediaItem.SubtitleConfiguration>()
     private var activeSubtitleId: String? = null
@@ -241,6 +267,11 @@ class MainActivity : FlutterFragmentActivity() {
                 "secure" -> {
                     if (call.arguments == true) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                     else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    result.success(null)
+                }
+                "privacyNotification" -> {
+                    privacyNotification = call.arguments == true
+                    refreshActiveMediaMetadata()
                     result.success(null)
                 }
                 "openUrl" -> {
@@ -438,8 +469,11 @@ class MainActivity : FlutterFragmentActivity() {
                     mediaGeneration++
                     loadedSubtitles.clear()
                     PlaybackService.current?.allowedSubtitleUris = emptySet()
+                    PlaybackService.current?.setPrivacyNotification(privacyNotification)
+                    val rawTitle = call.argument<String>("title")
+                    currentRawTitle = rawTitle
                     val builder = MediaItem.Builder().setUri(requireNotNull(call.argument<String>("url")))
-                        .setMediaMetadata(MediaMetadata.Builder().setTitle(call.argument<String>("title")).build())
+                        .setMediaMetadata(buildMediaMetadata(rawTitle))
                     if (call.argument<Boolean>("hls") == true) builder.setMimeType(MimeTypes.APPLICATION_M3U8)
                     baseItem = builder.build()
                     val initialSubtitle = registerSubtitle(call.argument<Map<String, String>>("subtitle"))
@@ -869,6 +903,7 @@ class MainActivity : FlutterFragmentActivity() {
         if (player != null) PlaybackService.current?.allowedSubtitleUris = emptySet()
         player = null
         baseItem = null
+        currentRawTitle = null
         mediaGeneration++
         loadedSubtitles.clear()
         activeSubtitleId = null

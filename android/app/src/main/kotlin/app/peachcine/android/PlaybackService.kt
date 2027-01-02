@@ -2,11 +2,17 @@ package app.peachcine.android
 
 import android.app.PendingIntent
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.ForwardingPlayer
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.util.BitmapLoader
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSourceBitmapLoader
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
@@ -16,10 +22,14 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import com.google.common.util.concurrent.Futures
+import com.google.common.util.concurrent.ListenableFuture
+import com.google.common.util.concurrent.MoreExecutors
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import java.io.IOException
 import java.net.Proxy
+import java.util.concurrent.atomic.AtomicLong
 
 @OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
@@ -37,6 +47,78 @@ class PlaybackService : MediaSessionService() {
     private val transport = OkHttpClient.Builder().proxy(Proxy.NO_PROXY)
         .followRedirects(false).followSslRedirects(false).build()
     @Volatile var allowedSubtitleUris: Set<Uri> = emptySet()
+    @Volatile var privacyNotification: Boolean = false
+        private set
+    private val privacyGeneration = AtomicLong(0L)
+
+    private inner class SanitizingBitmapLoader(
+        private val delegate: BitmapLoader
+    ) : BitmapLoader {
+        override fun supportsMimeType(mimeType: String): Boolean =
+            delegate.supportsMimeType(mimeType)
+
+        override fun loadBitmapFromMetadata(metadata: MediaMetadata): ListenableFuture<Bitmap>? {
+            if (privacyNotification) {
+                // 返回非空失败 Future，促使 Media3 MediaSessionLegacyStub 替换并作废已排队的旧 pendingBitmapLoadCallback
+                return Futures.immediateFailedFuture(IllegalStateException("Artwork suppressed"))
+            }
+            return super.loadBitmapFromMetadata(metadata)
+        }
+
+        override fun decodeBitmap(data: ByteArray): ListenableFuture<Bitmap> {
+            val gen = privacyGeneration.get()
+            if (privacyNotification) {
+                return Futures.immediateFailedFuture(IllegalStateException("Artwork suppressed"))
+            }
+            return guard(delegate.decodeBitmap(data), gen)
+        }
+
+        override fun loadBitmap(uri: Uri): ListenableFuture<Bitmap> {
+            val gen = privacyGeneration.get()
+            if (privacyNotification) {
+                return Futures.immediateFailedFuture(IllegalStateException("Artwork suppressed"))
+            }
+            return guard(delegate.loadBitmap(uri), gen)
+        }
+
+        private fun guard(
+            future: ListenableFuture<Bitmap>,
+            gen: Long
+        ): ListenableFuture<Bitmap> = Futures.transform(
+            future,
+            { bitmap ->
+                if (privacyNotification || privacyGeneration.get() != gen) {
+                    throw IllegalStateException("Artwork suppressed after privacy toggle")
+                }
+                bitmap
+            },
+            MoreExecutors.directExecutor()
+        )
+    }
+
+    private inner class SanitizedSessionPlayer(delegate: ExoPlayer) : ForwardingPlayer(delegate) {
+        override fun getMediaMetadata(): MediaMetadata =
+            if (privacyNotification) SANITIZED_METADATA else super.getMediaMetadata()
+
+        override fun getPlaylistMetadata(): MediaMetadata =
+            if (privacyNotification) SANITIZED_METADATA else super.getPlaylistMetadata()
+
+        override fun getCurrentMediaItem(): MediaItem? {
+            val item = super.getCurrentMediaItem() ?: return null
+            return if (privacyNotification) {
+                item.buildUpon().setMediaMetadata(SANITIZED_METADATA).build()
+            } else {
+                item
+            }
+        }
+    }
+
+    fun setPrivacyNotification(enabled: Boolean) {
+        if (privacyNotification != enabled) {
+            privacyNotification = enabled
+            privacyGeneration.incrementAndGet()
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -46,7 +128,11 @@ class PlaybackService : MediaSessionService() {
             this, 0, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        session = MediaSession.Builder(this, player).setSessionActivity(openApp).build()
+        val bitmapLoader = SanitizingBitmapLoader(DataSourceBitmapLoader.Builder(this).build())
+        session = MediaSession.Builder(this, SanitizedSessionPlayer(player))
+            .setSessionActivity(openApp)
+            .setBitmapLoader(bitmapLoader)
+            .build()
     }
 
     fun configure(
@@ -124,7 +210,7 @@ class PlaybackService : MediaSessionService() {
             .build()
         val previous = player
         player = replacement
-        session?.setPlayer(replacement)
+        session?.setPlayer(SanitizedSessionPlayer(replacement))
         previous.release()
         return replacement
     }
@@ -141,5 +227,15 @@ class PlaybackService : MediaSessionService() {
     companion object {
         var current: PlaybackService? = null
             private set
+
+        val SANITIZED_METADATA: MediaMetadata = MediaMetadata.Builder()
+            .setTitle("正在播放媒体")
+            .setDisplayTitle("正在播放媒体")
+            .setSubtitle("")
+            .setArtist("")
+            .setAlbumTitle("")
+            .setArtworkUri(null)
+            .setArtworkData(null, null)
+            .build()
     }
 }

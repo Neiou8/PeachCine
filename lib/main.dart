@@ -242,12 +242,17 @@ class _PeachCineState extends ConsumerState<PeachCine>
       final savedLayout = await db.setting('catalog_layout');
       final lock = await db.setting('lock') == 'true';
       final secure = await db.setting('secure') == 'true';
+      final privacyNotification =
+          await db.setting('privacy_notification') == 'true';
       if (!mounted) return;
       ref.read(appLockEnabledProvider.notifier).state = lock;
       ref.read(themeModeProvider.notifier).state = parseThemeMode(savedTheme);
       ref.read(catalogLayoutProvider.notifier).state =
           CatalogLayout.fromSetting(savedLayout);
       if (secure) await systemChannel.invokeMethod<void>('secure', true);
+      if (privacyNotification) {
+        await systemChannel.invokeMethod<void>('privacyNotification', true);
+      }
       if (mounted) {
         setState(() {
           locked = lock;
@@ -303,6 +308,10 @@ class _PeachCineState extends ConsumerState<PeachCine>
     final connection = ref.watch(connectionProvider);
     final themeMode = ref.watch(themeModeProvider);
     final router = ref.watch(_router);
+
+    if (connection.value == null && sessionOpened) {
+      sessionOpened = false;
+    }
 
     if (loaded &&
         restored &&
@@ -449,7 +458,7 @@ class _AppLockScreen extends StatelessWidget {
                     ),
                     const SizedBox(height: 6),
                     Text(
-                      '请使用指纹或系统锁屏密码解锁私有片库',
+                      '请使用指纹、面容或系统锁屏密码解锁私有片库',
                       textAlign: TextAlign.center,
                       style: Theme.of(context).textTheme.bodySmall,
                     ),
@@ -458,7 +467,7 @@ class _AppLockScreen extends StatelessWidget {
                       width: double.infinity,
                       child: FilledButton.icon(
                         onPressed: unlocking ? null : onUnlock,
-                        icon: const Icon(Icons.fingerprint_rounded),
+                        icon: const Icon(Icons.lock_open_rounded),
                         label: Text(unlocking ? '正在验证...' : '验证身份'),
                       ),
                     ),
